@@ -4610,28 +4610,35 @@ impl Tab {
             status = Some(fl!("gallery-preview-missing"));
         }
 
-        let status_label = status.clone();
         let mut body = widget::column::with_capacity(2)
             .spacing(space_xs)
             .align_x(Alignment::Center);
         if let Some(preview) = preview {
             body = body.push(widget::container(preview).center(Length::Fill));
         }
+        #[cfg(feature = "a11y")]
+        {
+            let announcement = fl!(
+                "gallery-preview-announcement",
+                filename = name.unwrap_or_default(),
+                status = status
+                    .clone()
+                    .unwrap_or_else(|| fl!("gallery-preview-ready"))
+            );
+            let indicator: Element<'_, Message> = match status {
+                Some(status) => widget::text::body(status).into(),
+                None => widget::space::horizontal().height(0.0).into(),
+            };
+            body = body.push(
+                mouse_area::MouseArea::new(indicator)
+                    .a11y_status(self.gallery_status_id.clone(), announcement),
+            );
+        }
+        #[cfg(not(feature = "a11y"))]
         if let Some(status) = status {
             body = body.push(widget::text::body(status));
         }
         let body = widget::container(body).center(Length::Fill);
-        #[cfg(feature = "a11y")]
-        let body = mouse_area::MouseArea::new(body).a11y_status(
-            self.gallery_status_id.clone(),
-            fl!(
-                "gallery-preview-announcement",
-                filename = name.unwrap_or_default(),
-                status = status_label.unwrap_or_else(|| fl!("gallery-preview-ready"))
-            ),
-        );
-        #[cfg(not(feature = "a11y"))]
-        let _ = status_label;
 
         let mut previous = false;
         let mut next = false;

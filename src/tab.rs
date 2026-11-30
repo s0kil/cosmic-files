@@ -7023,7 +7023,7 @@ mod tests {
 
     #[test]
     fn breadcrumb_commands_use_the_clicked_ancestor() -> io::Result<()> {
-        use super::{Command, LocationMenuAction, PreviewKind};
+        use super::{AbsoluteOffset, Command, LocationMenuAction, PreviewKind};
         use cosmic::widget::menu::action::MenuAction;
 
         let fixture = tempfile::tempdir()?;
@@ -7038,6 +7038,7 @@ mod tests {
             widget::Id::unique(),
             None,
         );
+        tab.scroll_opt = Some(AbsoluteOffset { x: 0.0, y: 0.0 });
         for action in [
             LocationMenuAction::OpenInNewTab(1),
             LocationMenuAction::OpenInNewWindow(1),
@@ -7054,7 +7055,7 @@ mod tests {
                         .path_opt()
                         .expect("preview should address the ancestor")
                 }
-                _ => panic!("unexpected breadcrumb command for {action:?}"),
+                _ => panic!("unexpected breadcrumb commands for {action:?}: {commands:?}"),
             };
             assert_eq!(selected, &parent);
         }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::ffi::OsString;
+use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use cosmic::cosmic_config::{self, ConfigGet, ConfigSet};
 use cosmic::iced::futures::{SinkExt, StreamExt, channel::mpsc};
@@ -65,33 +66,11 @@ impl SavedSearchRoot {
 
     #[cfg(unix)]
     pub(crate) fn capture(path: &Path) -> io::Result<Self> {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
+        let metadata = persistent_path_metadata(path)?;
+        if !metadata.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
         }
-        if Self::unsupported_mount_namespace(path) {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        crate::storage::check_persistent_mounts(path)?;
-        let mut checked = PathBuf::new();
-        let mut metadata = None;
-        for component in path.components() {
-            checked.push(component.as_os_str());
-            let info = checked.symlink_metadata()?;
-            if info.file_type().is_symlink() {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            if !info.is_dir() {
-                return Err(io::ErrorKind::NotADirectory.into());
-            }
-            metadata = Some(info);
-        }
-        metadata
-            .and_then(|metadata| Self::from_metadata(&checked, &metadata))
-            .ok_or_else(|| io::ErrorKind::Unsupported.into())
+        Self::from_metadata(path, &metadata).ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
 
     #[cfg(unix)]
@@ -132,6 +111,88 @@ impl SavedSearchRoot {
             return Err(io::ErrorKind::NotFound.into());
         }
         Ok(PathBuf::from(current.path))
+    }
+}
+
+fn persistent_path_metadata(path: &Path) -> io::Result<Metadata> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    if SavedSearchRoot::unsupported_mount_namespace(path) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    crate::storage::check_persistent_mounts(path)?;
+    let mut checked = PathBuf::new();
+    let mut metadata = None;
+    for component in path.components() {
+        if metadata
+            .as_ref()
+            .is_some_and(|previous: &Metadata| !previous.is_dir())
+        {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        checked.push(component.as_os_str());
+        let info = fs::symlink_metadata(&checked)?;
+        if info.is_symlink() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        metadata = Some(info);
+    }
+    metadata.ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FilePinIdentity {
+    device: u64,
+    inode: u64,
+    // Birth time distinguishes a new file that happens to reuse the inode.
+    created: SystemTime,
+}
+
+impl FilePinIdentity {
+    #[cfg(unix)]
+    pub(crate) fn observe(path: &Path, metadata: &Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        if !path.is_absolute()
+            || SavedSearchRoot::unsupported_mount_namespace(path)
+            || !metadata.is_file()
+            || crate::item::FsKind::new(metadata) != crate::item::FsKind::Local
+        {
+            return None;
+        }
+        let created = metadata.created().ok()?;
+        created.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            created,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn observe(_path: &Path, _metadata: &Metadata) -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn capture(path: &Path) -> io::Result<Option<Self>> {
+        let metadata = persistent_path_metadata(path)?;
+        if !metadata.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self::observe(path, &metadata))
+    }
+
+    pub(crate) fn revalidate(&self, path: &Path) -> io::Result<()> {
+        match Self::capture(path)? {
+            Some(current) if self == &current => Ok(()),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        }
     }
 }
 
@@ -198,6 +259,38 @@ impl SavedSearchEntry {
         match self {
             Self::Ready(search) => search.id,
             Self::Unreadable(id) => *id,
+        }
+    }
+
+    pub(crate) fn sidebar_label(&self, entries: &[Self]) -> String {
+        let Self::Ready(search) = self else {
+            return crate::fl!("saved-search-unreadable");
+        };
+        let mut peers = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Self::Ready(peer) if peer.id != search.id && peer.label == search.label => {
+                    Some(peer)
+                }
+                _ => None,
+            })
+            .peekable();
+        if peers.peek().is_none() {
+            return search.label.clone();
+        }
+        let label = format!(
+            "{} — {} · {}",
+            search.label,
+            search.query,
+            search.root.path().display()
+        );
+        if peers.any(|peer| {
+            peer.query == search.query
+                && peer.root.path().to_string_lossy() == search.root.path().to_string_lossy()
+        }) {
+            format!("{label} ({:016x})", search.id.0)
+        } else {
+            label
         }
     }
 }
@@ -358,6 +451,31 @@ mod tests {
 
     use super::*;
     use crate::config::{CONFIG_VERSION, Favorite};
+
+    #[test]
+    fn equal_saved_search_names_and_queries_have_distinct_sidebar_labels() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let first = SavedSearch::capture(
+            "Budget".into(),
+            fixture.path(),
+            "filing".into(),
+            false,
+            SearchPreferences::default(),
+        )?;
+        let mut second = first.clone();
+        second.id = SavedSearchId(first.id.0.wrapping_add(1));
+        second.preferences.traversal = SearchTraversal::CurrentFolder;
+        let entries = [
+            SavedSearchEntry::Ready(first),
+            SavedSearchEntry::Ready(second),
+        ];
+        let first_label = entries[0].sidebar_label(&entries);
+        let second_label = entries[1].sidebar_label(&entries);
+        assert_ne!(first_label, second_label);
+        assert!(first_label.starts_with("Budget — filing"));
+        assert!(second_label.starts_with("Budget — filing"));
+        Ok(())
+    }
 
     #[test]
     fn saved_searches_preserve_favorites_and_load_valid_records_independently() -> anyhow::Result<()>

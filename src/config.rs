@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::any::TypeId;
+use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 
@@ -13,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::FxOrderMap;
 use crate::app::App;
 use crate::location::Location;
+use crate::saved_search::FilePinIdentity;
 use crate::tab::{HeadingOptions, View};
 
 pub use crate::context_action::{ContextActionPreset, ContextActionSelection};
@@ -76,6 +79,14 @@ pub enum Favorite {
         path: PathBuf,
         name: String,
     },
+    PinnedFile {
+        // Preserve the original filename bytes on Unix.
+        path: OsString,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        identity: Option<FilePinIdentity>,
+    },
 }
 
 impl Favorite {
@@ -94,6 +105,19 @@ impl Favorite {
         .unwrap_or(Self::Path(path))
     }
 
+    pub(crate) fn from_network_location(uri: &str, name: &str, path: PathBuf) -> Option<Self> {
+        let mut uri = url::Url::parse(uri).ok()?;
+        uri.set_password(None).ok()?;
+        uri.set_username("").ok()?;
+        uri.set_query(None);
+        uri.set_fragment(None);
+        Some(Self::Network {
+            uri: uri.into(),
+            name: name.into(),
+            path,
+        })
+    }
+
     pub fn path_opt(&self) -> Option<PathBuf> {
         match self {
             Self::Home => dirs::home_dir(),
@@ -105,6 +129,7 @@ impl Favorite {
             Self::Path(path) => Some(path.clone()),
             Self::Network { path, .. } => Some(path.clone()),
             Self::Named { path, .. } => Some(path.clone()),
+            Self::PinnedFile { path, .. } => Some(PathBuf::from(path)),
         }
     }
 
@@ -113,6 +138,12 @@ impl Favorite {
         match self {
             Self::Home => Some(crate::fl!("home")),
             Self::Named { name, .. } | Self::Network { name, .. } => Some(name.clone()),
+            Self::PinnedFile {
+                name: Some(name), ..
+            } => Some(name.clone()),
+            Self::PinnedFile { path, .. } => std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
             _ => self
                 .path_opt()?
                 .file_name()
@@ -129,6 +160,11 @@ impl Favorite {
                 name: name.to_string(),
                 path: path.clone(),
             },
+            Self::PinnedFile { path, identity, .. } => Self::PinnedFile {
+                path: path.clone(),
+                name: Some(name.to_string()),
+                identity: identity.clone(),
+            },
             other => match other.path_opt() {
                 Some(path) => Self::Named {
                     path,
@@ -137,6 +173,13 @@ impl Favorite {
                 None => other.clone(),
             },
         }
+    }
+
+    pub(crate) fn same_file_pin(&self, expected: &Self) -> bool {
+        matches!((self, expected), (
+            Self::PinnedFile { path, identity, .. },
+            Self::PinnedFile { path: old_path, identity: old_identity, .. },
+        ) if path == old_path && identity == old_identity)
     }
 }
 
@@ -217,6 +260,43 @@ pub struct Config {
 }
 
 impl Config {
+    pub(crate) fn edit_favorites(
+        &mut self,
+        handler: Option<&cosmic_config::Config>,
+        edit: impl FnOnce(&mut Vec<Favorite>),
+    ) -> Result<bool, cosmic_config::Error> {
+        use cosmic_config::{ConfigGet, ConfigSet};
+
+        let Some(handler) = handler else {
+            let old = self.favorites.clone();
+            edit(&mut self.favorites);
+            return Ok(old != self.favorites);
+        };
+        let directory = handler
+            .user_path()
+            .ok_or(cosmic_config::Error::NoConfigDirectory)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(".favorites-write-lock"))?;
+        lock.lock()?;
+        let stored = match handler.get_local::<Vec<Favorite>>("favorites") {
+            Ok(stored) => stored,
+            Err(cosmic_config::Error::NotFound) => self.favorites.clone(),
+            Err(error) => return Err(error),
+        };
+        let mut updated = stored.clone();
+        edit(&mut updated);
+        if updated != stored {
+            handler.set("favorites", &updated)?;
+        }
+        let changed = self.favorites != updated;
+        self.favorites = updated;
+        Ok(changed)
+    }
+
     pub fn load() -> (Option<cosmic_config::Config>, Self) {
         match cosmic_config::Config::new(App::APP_ID, CONFIG_VERSION) {
             Ok(config_handler) => {
@@ -445,6 +525,57 @@ pub struct TimeConfig {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn edited_favorites_preserve_old_records_and_keep_concurrent_additions() -> anyhow::Result<()> {
+        use cosmic_config::{ConfigGet, ConfigSet};
+        use std::os::unix::ffi::OsStringExt;
+
+        let fixture = tempfile::tempdir()?;
+        let config = cosmic_config::Config::with_custom_path(
+            "sidebar-test",
+            CONFIG_VERSION,
+            fixture.path().to_path_buf(),
+        )?;
+        let legacy = vec![
+            Favorite::Home,
+            Favorite::Named {
+                path: fixture.path().join("old-folder"),
+                name: "Old name".into(),
+            },
+        ];
+        config.set("favorites", &legacy)?;
+        assert_eq!(config.get_local::<Vec<Favorite>>("favorites")?, legacy);
+        std::fs::remove_file(config.user_path().unwrap().join("favorites"))?;
+        let mut first = Config {
+            favorites: legacy.clone(),
+            ..Config::default()
+        };
+        let mut second = first.clone();
+        let raw_name = OsString::from_vec(b"pinned-\xff".to_vec());
+        let path = fixture.path().join(raw_name);
+        std::fs::write(&path, "unchanged")?;
+        let identity = FilePinIdentity::capture(&path)?.expect("fixture has a stable identity");
+        let pin = Favorite::PinnedFile {
+            path: path.clone().into_os_string(),
+            name: None,
+            identity: Some(identity),
+        };
+        first.edit_favorites(Some(&config), |favorites| favorites.push(pin.clone()))?;
+        let folder = Favorite::Path(fixture.path().join("new-folder"));
+        second.edit_favorites(Some(&config), |favorites| favorites.push(folder.clone()))?;
+        let mut expected = legacy;
+        expected.extend([pin.clone(), folder]);
+        assert_eq!(config.get_local::<Vec<Favorite>>("favorites")?, expected);
+        assert_eq!(second.favorites, expected);
+        first.edit_favorites(Some(&config), |favorites| {
+            favorites.retain(|favorite| favorite != &pin)
+        })?;
+        assert_eq!(std::fs::read_to_string(path)?, "unchanged");
+        assert!(first.favorites.iter().all(|favorite| favorite != &pin));
+        Ok(())
+    }
+
     #[test]
     fn favorite_with_label_converts_path_to_named() {
         let favorite = Favorite::Path(PathBuf::from("/some/dir"));
@@ -471,6 +602,19 @@ mod tests {
                 name: "Custom".to_string(),
                 path: PathBuf::from("/run/mount/example"),
             }
+        );
+    }
+
+    #[test]
+    fn new_network_reference_excludes_uri_credentials_and_tokens() {
+        let favorite = Favorite::from_network_location(
+            "sftp://user:password@example.com/shared?token=test#secret",
+            "Shared",
+            "/shared".into(),
+        )
+        .unwrap();
+        assert!(
+            matches!(favorite, Favorite::Network { uri, .. } if uri == "sftp://example.com/shared")
         );
     }
 

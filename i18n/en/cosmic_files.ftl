@@ -229,6 +229,11 @@ favorite-path-error-description =
     Would you like to remove it from the sidebar?
 remove = Remove
 keep = Keep
+file-pin-unavailable = Pinned file unavailable
+file-pin-unavailable-description =
+    The file at “{$path}” could not be verified. Choose the file again to update this pin.
+file-pin-choose = Choose File
+file-pin-reselect = Choose File for Pin…
 
 # Context Pages
 
@@ -391,6 +396,7 @@ type-to-search-select = Selects the first matching file or folder
 
 # Context menu
 add-to-sidebar = Add to sidebar
+pin-item = Pin item
 pin-item-location = Pin item location
 pin-item-locations = Pin item locations
 pin-containing-folder = Pin containing folder

@@ -26,7 +26,7 @@ use recently_used_xbel::update_recently_used;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::any::TypeId;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{self, Instant};
 use std::{env, fmt, fs};
@@ -42,7 +42,7 @@ use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{Location, ScannedLocation};
 use crate::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
-use crate::storage::{SidebarStorage, reconcile_watcher, watcher_metadata_paths};
+use crate::storage::{SidebarStorage, StorageRequests, reconcile_watcher, watcher_metadata_paths};
 use crate::tab::{self, HeadingOptions, Tab};
 use crate::trash::TrashItemSize;
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
@@ -501,8 +501,46 @@ impl<M: Send + 'static> Dialog<M> {
 
 #[derive(Clone, Debug)]
 enum DialogPage {
-    NewFolder { parent: PathBuf, name: String },
-    Replace { filename: String },
+    NewFolder {
+        parent: PathBuf,
+        name: String,
+        kind: Option<PathKind>,
+    },
+    Replace {
+        location: Location,
+        filename: String,
+    },
+    PathError(String),
+}
+
+#[derive(Clone, Debug)]
+enum PathKind {
+    Directory,
+    File,
+    Missing,
+    Unavailable(String),
+}
+
+impl PathKind {
+    fn read(path: &Path) -> Self {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Self::Directory,
+            Ok(_) => Self::File,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(error) => Self::Unavailable(format!("{}: {error}", path.display())),
+        }
+    }
+}
+
+fn valid_folder_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
+#[derive(Clone, Debug)]
+enum OpenSelection {
+    Accept(Vec<PathBuf>),
+    Navigate(PathBuf),
+    Reject,
 }
 
 #[derive(Clone, Debug)]
@@ -526,7 +564,9 @@ enum Message {
     Config(Config),
     DialogCancel,
     DialogComplete,
-    DialogUpdate(DialogPage),
+    FolderName(String),
+    FolderNameChecked(u64, PathBuf, String, Option<PathKind>),
+    FolderCreated(u64, Location, PathBuf, Option<Result<(), String>>),
     Filename(String),
     Filter(usize),
     Key(Modifiers, Key, Physical, Option<SmolStr>),
@@ -539,15 +579,19 @@ enum Message {
     WatcherUpdated(WatcherWrapper, FxHashSet<PathBuf>),
     FavoriteType(PathBuf, u64, bool),
     Open,
+    OpenChecked(u64, Location, Vec<PathBuf>, Option<OpenSelection>),
     RevealInParent,
     Preview,
     Save(bool),
+    SaveChecked(u64, Location, String, bool, Option<PathKind>),
     ScrollTab(i16),
     SearchActivate,
+    SearchActivateWithFocus(Location, Option<widget::Id>),
     SearchClear,
     SearchInput(String),
     SearchSubmit,
-    SearchPreedit(bool),
+    SearchInputFocus(bool),
+    SearchPreedit(window::Id, bool),
     Surface(cosmic::surface::Action<Message>),
     #[allow(clippy::enum_variant_names)]
     TabMessage(tab::Message),
@@ -619,6 +663,7 @@ struct App {
     choices: Vec<DialogChoice>,
     context_page: ContextPage,
     dialog_pages: VecDeque<DialogPage>,
+    path_requests: StorageRequests,
     dialog_text_input: widget::Id,
     filters: Vec<DialogFilter>,
     filter_selected: Option<usize>,
@@ -630,6 +675,7 @@ struct App {
     initial_path_fallback: Option<(Location, PathBuf)>,
     result_opt: Option<DialogResult>,
     search_id: widget::Id,
+    search_focused: bool,
     search_composing: bool,
     tab: Tab,
     key_binds: HashMap<KeyBind, Action>,
@@ -643,6 +689,13 @@ struct App {
 }
 
 impl App {
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.tab
+            .selected_items()
+            .filter_map(|item| item.path_opt().cloned())
+            .collect()
+    }
+
     fn button_view(&self) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
             space_xxxs,
@@ -866,22 +919,30 @@ impl App {
 
     fn search_set(&mut self, term_opt: Option<String>) -> Task<Message> {
         let was_search = self.tab.search_status().is_some();
-        let mut selection = None;
-        let location = match term_opt {
-            Some(term) => self.tab.location.search_scope().map(|scope| {
-                self.tab.remember_search_origin();
-                Location::Search(scope, term, self.tab.config.show_hidden, Instant::now())
-            }),
-            None => self.tab.take_search_origin().map(|(origin, selected)| {
-                selection = (!selected.is_empty()).then_some(selected);
-                origin
-            }),
+        let (entering_search, selection) = match term_opt {
+            Some(term) => {
+                let Some(scope) = self.tab.location.search_scope() else {
+                    return Task::none();
+                };
+                self.tab.remember_search_origin(None);
+                let location =
+                    Location::Search(scope, term, self.tab.config.show_hidden, Instant::now());
+                self.tab.change_location(&location, None);
+                if !was_search {
+                    self.search_focused = true;
+                    self.search_composing = false;
+                }
+                (!was_search, None)
+            }
+            None => {
+                let Some(selected) = self.tab.leave_search() else {
+                    return Task::none();
+                };
+                self.search_focused = false;
+                self.search_composing = false;
+                (false, (!selected.is_empty()).then_some(selected))
+            }
         };
-        let Some(location) = location else {
-            return Task::none();
-        };
-        let entering_search = matches!(location, Location::Search(..)) && !was_search;
-        self.tab.change_location(&location, None);
         Task::batch([
             self.update_title(),
             self.update_watcher(),
@@ -1123,6 +1184,7 @@ impl Application for App {
             choices: Vec::new(),
             context_page: ContextPage::Preview(None, PreviewKind::Selected),
             dialog_pages: VecDeque::new(),
+            path_requests: StorageRequests::default(),
             dialog_text_input: widget::Id::new("Dialog Text Input"),
             filters: Vec::new(),
             filter_selected: None,
@@ -1132,6 +1194,7 @@ impl Application for App {
             nav_model: segmented_button::ModelBuilder::default().build(),
             result_opt: None,
             search_id: widget::Id::new("Dialog File Search"),
+            search_focused: false,
             search_composing: false,
             tab,
             key_binds,
@@ -1204,7 +1267,7 @@ impl Application for App {
         let dialog_page = self.dialog_pages.front()?;
 
         let dialog = match dialog_page {
-            DialogPage::NewFolder { parent, name } => {
+            DialogPage::NewFolder { name, kind, .. } => {
                 let mut dialog = widget::dialog().title(fl!("create-new-folder"));
 
                 let complete_maybe = if name.is_empty() {
@@ -1219,21 +1282,29 @@ impl Application for App {
                     dialog = dialog.tertiary_action(widget::text::body(fl!("name-no-slashes")));
                     None
                 } else {
-                    let path = parent.join(name);
-                    if path.exists() {
-                        if path.is_dir() {
+                    match kind {
+                        Some(PathKind::Directory) => {
                             dialog = dialog
                                 .tertiary_action(widget::text::body(fl!("folder-already-exists")));
-                        } else {
+                            None
+                        }
+                        Some(PathKind::File) => {
                             dialog = dialog
                                 .tertiary_action(widget::text::body(fl!("file-already-exists")));
+                            None
                         }
-                        None
-                    } else {
-                        if name.starts_with('.') {
-                            dialog = dialog.tertiary_action(widget::text::body(fl!("name-hidden")));
+                        Some(PathKind::Missing) => {
+                            if name.starts_with('.') {
+                                dialog =
+                                    dialog.tertiary_action(widget::text::body(fl!("name-hidden")));
+                            }
+                            Some(Message::DialogComplete)
                         }
-                        Some(Message::DialogComplete)
+                        Some(PathKind::Unavailable(error)) => {
+                            dialog = dialog.tertiary_action(widget::text::body(error.as_str()));
+                            None
+                        }
+                        None => None,
                     }
                 };
 
@@ -1250,19 +1321,14 @@ impl Application for App {
                             widget::text::body(fl!("folder-name")).into(),
                             widget::text_input("", name.as_str())
                                 .id(self.dialog_text_input.clone())
-                                .on_input(move |name| {
-                                    Message::DialogUpdate(DialogPage::NewFolder {
-                                        parent: parent.clone(),
-                                        name,
-                                    })
-                                })
+                                .on_input(Message::FolderName)
                                 .on_submit_maybe(complete_maybe.map(|maybe| move |_| maybe.clone()))
                                 .into(),
                         ])
                         .spacing(space_xxs),
                     )
             }
-            DialogPage::Replace { filename } => widget::dialog()
+            DialogPage::Replace { filename, .. } => widget::dialog()
                 .title(fl!("replace-title", filename = filename.as_str()))
                 .icon(widget::icon::from_name("dialog-question").size(64))
                 .body(fl!("replace-warning"))
@@ -1271,6 +1337,12 @@ impl Application for App {
                         .on_press(Message::DialogComplete)
                         .id(REPLACE_BUTTON_ID.clone()),
                 )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                ),
+            DialogPage::PathError(error) => widget::dialog()
+                .title(fl!("failed"))
+                .body(error.as_str())
                 .secondary_action(
                     widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                 ),
@@ -1296,6 +1368,8 @@ impl Application for App {
                         .id(self.search_id.clone())
                         .on_clear(Message::SearchClear)
                         .on_input(Message::SearchInput)
+                        .on_focus(Message::SearchInputFocus(true))
+                        .on_unfocus(Message::SearchInputFocus(false))
                         .on_submit(|_| Message::SearchSubmit)
                         .into(),
                 );
@@ -1409,6 +1483,7 @@ impl Application for App {
 
         if self.search_get().is_some() {
             if std::mem::take(&mut self.search_composing) {
+                self.search_focused = true;
                 return widget::text_input::focus(self.search_id.clone());
             }
             return self.search_set(None);
@@ -1443,6 +1518,7 @@ impl Application for App {
         match message {
             Message::None => {}
             Message::Cancel => {
+                self.path_requests.cancel();
                 self.tab
                     .update(tab::Message::SearchStop, Modifiers::empty());
                 self.result_opt = Some(DialogResult::Cancel);
@@ -1475,38 +1551,116 @@ impl Application for App {
                 }
             }
             Message::DialogCancel => {
+                self.path_requests.cancel();
                 self.dialog_pages.pop_front();
             }
-            Message::DialogComplete => {
-                if let Some(dialog_page) = self.dialog_pages.pop_front() {
-                    match dialog_page {
-                        DialogPage::NewFolder { parent, name } => {
-                            let path = parent.join(name);
-                            match fs::create_dir(&path) {
-                                Ok(()) => {
-                                    // cd to directory
-                                    let message = Message::TabMessage(tab::Message::Location(
-                                        Location::Path(path),
-                                    ));
-                                    return self.update(message);
-                                }
-                                Err(err) => {
-                                    log::warn!("failed to create {}: {}", path.display(), err);
-                                }
-                            }
-                        }
-                        DialogPage::Replace { .. } => {
-                            return self.update(Message::Save(true));
-                        }
+            Message::DialogComplete => match self.dialog_pages.front().cloned() {
+                Some(DialogPage::NewFolder {
+                    parent,
+                    name,
+                    kind: Some(PathKind::Missing),
+                }) if valid_folder_name(&name) => {
+                    self.dialog_pages.pop_front();
+                    let location = self.tab.location.clone();
+                    let path = parent.join(name);
+                    let request = self.path_requests.start();
+                    let id = request.id();
+                    return Task::perform(
+                        async move {
+                            let probe = path.clone();
+                            let result = request
+                                .run(
+                                    &Location::Path(parent),
+                                    "chooser-create-folder",
+                                    move || {
+                                        fs::create_dir(&probe).map_err(|error| {
+                                            format!("{}: {error}", probe.display())
+                                        })
+                                    },
+                                )
+                                .await;
+                            (location, path, result)
+                        },
+                        move |(location, path, result)| {
+                            cosmic::action::app(Message::FolderCreated(id, location, path, result))
+                        },
+                    );
+                }
+                Some(DialogPage::Replace { location, filename }) => {
+                    self.dialog_pages.pop_front();
+                    if self.tab.location == location
+                        && matches!(&self.flags.kind, DialogKind::SaveFile { filename: current } if current == &filename)
+                    {
+                        return self.update(Message::Save(true));
+                    }
+                }
+                _ => {}
+            },
+            Message::FolderName(input) => {
+                if let Some(DialogPage::NewFolder { parent, name, kind }) =
+                    self.dialog_pages.front_mut()
+                {
+                    *name = input.clone();
+                    *kind = None;
+                    self.path_requests.cancel();
+                    if valid_folder_name(&input) {
+                        let parent = parent.clone();
+                        let request = self.path_requests.start();
+                        let id = request.id();
+                        return Task::perform(
+                            async move {
+                                let path = parent.join(&input);
+                                let kind = request
+                                    .run(
+                                        &Location::Path(parent.clone()),
+                                        "chooser-folder-name",
+                                        move || PathKind::read(&path),
+                                    )
+                                    .await;
+                                (parent, input, kind)
+                            },
+                            move |(parent, name, kind)| {
+                                cosmic::action::app(Message::FolderNameChecked(
+                                    id, parent, name, kind,
+                                ))
+                            },
+                        );
                     }
                 }
             }
-            Message::DialogUpdate(dialog_page) => {
-                if !self.dialog_pages.is_empty() {
-                    self.dialog_pages[0] = dialog_page;
+            Message::FolderNameChecked(id, parent, name, checked) => {
+                if self.path_requests.complete(id)
+                    && let Some(DialogPage::NewFolder {
+                        parent: current_parent,
+                        name: current_name,
+                        kind,
+                    }) = self.dialog_pages.front_mut()
+                    && parent == *current_parent
+                    && name == *current_name
+                {
+                    *kind = checked;
+                }
+            }
+            Message::FolderCreated(id, location, path, result) => {
+                if self.path_requests.complete(id)
+                    && self.tab.location == location
+                    && self.dialog_pages.is_empty()
+                {
+                    match result {
+                        Some(Ok(())) => {
+                            return self.update(Message::TabMessage(tab::Message::Location(
+                                Location::Path(path),
+                            )));
+                        }
+                        Some(Err(error)) => {
+                            self.dialog_pages.push_back(DialogPage::PathError(error))
+                        }
+                        None => {}
+                    }
                 }
             }
             Message::Filename(new_filename) => {
+                self.path_requests.cancel();
                 // Select based on filename
                 self.tab.select_name(&new_filename);
 
@@ -1648,9 +1802,11 @@ impl Application for App {
             }
             Message::NewFolder => {
                 if let Some(path) = self.tab.location.path_opt() {
+                    self.path_requests.cancel();
                     self.dialog_pages.push_back(DialogPage::NewFolder {
                         parent: path.clone(),
                         name: String::new(),
+                        kind: None,
                     });
                     return widget::text_input::focus(self.dialog_text_input.clone());
                 }
@@ -1692,55 +1848,95 @@ impl Application for App {
                 }
             },
             Message::Open => {
-                let mut paths = Vec::new();
-                if let Some(items) = self.tab.items_opt() {
-                    for item in items {
-                        if item.state.selected
-                            && let Some(path) = item.path_opt()
-                        {
-                            paths.push(path.clone());
-                            if self.flags.config.show_recents {
-                                let _ = update_recently_used(
-                                    path,
-                                    Self::APP_ID.to_string(),
-                                    "cosmic-files".to_string(),
-                                    None,
-                                );
+                if !self.dialog_pages.is_empty() {
+                    return Task::none();
+                }
+                let selected = self.selected_paths();
+                let location = self.tab.location.clone();
+                let directory = self.flags.kind.is_dir();
+                let paths = match (&location, selected.is_empty(), directory) {
+                    (Location::Path(path), true, true) => vec![path.clone()],
+                    (_, true, _) => return Task::none(),
+                    (_, false, _) => selected.clone(),
+                };
+                let request = self.path_requests.start();
+                let id = request.id();
+                return Task::perform(
+                    async move {
+                        let selection = async {
+                            for path in &paths {
+                                let probe = path.clone();
+                                let kind = request
+                                    .clone()
+                                    .run(&Location::Path(path.clone()), "chooser-open", move || {
+                                        PathKind::read(&probe)
+                                    })
+                                    .await?;
+                                match kind {
+                                    PathKind::Directory if !directory && paths.len() == 1 => {
+                                        return Some(OpenSelection::Navigate(path.clone()));
+                                    }
+                                    PathKind::Directory if directory => {}
+                                    PathKind::File if !directory => {}
+                                    _ => return Some(OpenSelection::Reject),
+                                }
                             }
+                            Some(OpenSelection::Accept(paths))
                         }
-                    }
-                }
-
-                // Ensure selection is allowed
-                //TODO: improve tab logic so this doesn't block the open button so often
-                for path in &paths {
-                    let path_is_dir = path.is_dir();
-                    if path_is_dir != self.flags.kind.is_dir() {
-                        if path_is_dir && paths.len() == 1 {
-                            // If the only selected item is a directory and we are selecting files, cd to it
-                            let message = Message::TabMessage(tab::Message::Location(
-                                Location::Path(path.clone()),
-                            ));
-                            return self.update(message);
-                        }
-
-                        // Otherwise, this is not a legal selection
-                        return Task::none();
-                    }
-                }
-
-                // If there are proper matching items, return them
-                if !paths.is_empty() {
-                    self.result_opt = Some(DialogResult::Open(paths));
-                    return window::close(self.flags.window_id);
-                }
-
-                // If we are in directory mode, return the current directory
-                if self.flags.kind.is_dir()
-                    && let Location::Path(tab_path) = &self.tab.location
+                        .await;
+                        (location, selected, selection)
+                    },
+                    move |(location, selected, selection)| {
+                        cosmic::action::app(Message::OpenChecked(id, location, selected, selection))
+                    },
+                );
+            }
+            Message::OpenChecked(id, location, selected, result) => {
+                if self.path_requests.complete(id)
+                    && self.tab.location == location
+                    && self.dialog_pages.is_empty()
+                    && self.selected_paths() == selected
                 {
-                    self.result_opt = Some(DialogResult::Open(vec![tab_path.clone()]));
-                    return window::close(self.flags.window_id);
+                    match result {
+                        Some(OpenSelection::Navigate(path)) => {
+                            return self.update(Message::TabMessage(tab::Message::Location(
+                                Location::Path(path),
+                            )));
+                        }
+                        Some(OpenSelection::Accept(paths)) => {
+                            self.result_opt = Some(DialogResult::Open(paths));
+                            let recents = if self.flags.config.show_recents && !selected.is_empty()
+                            {
+                                Task::perform(
+                                    async move {
+                                        let mut requests = StorageRequests::default();
+                                        requests
+                                            .start()
+                                            .run_background(
+                                                &Location::Recents,
+                                                "chooser-recents",
+                                                move || {
+                                                    for path in selected {
+                                                        let _ = update_recently_used(
+                                                            &path,
+                                                            Self::APP_ID.to_string(),
+                                                            "cosmic-files".to_string(),
+                                                            None,
+                                                        );
+                                                    }
+                                                },
+                                            )
+                                            .await;
+                                    },
+                                    |()| cosmic::action::none(),
+                                )
+                            } else {
+                                Task::none()
+                            };
+                            return Task::batch([window::close(self.flags.window_id), recents]);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Message::Preview => {
@@ -1753,21 +1949,58 @@ impl Application for App {
                 if let DialogKind::SaveFile { filename } = &self.flags.kind
                     && !filename.is_empty()
                     && let Some(tab_path) = self.tab.location.path_opt()
+                    && self.dialog_pages.is_empty()
                 {
-                    let path = tab_path.join(filename);
-                    if path.is_dir() {
-                        // cd to directory
-                        let message =
-                            Message::TabMessage(tab::Message::Location(Location::Path(path)));
-                        return self.update(message);
-                    } else if !replace && path.exists() {
-                        self.dialog_pages.push_back(DialogPage::Replace {
-                            filename: filename.clone(),
-                        });
-                        return widget::button::focus(REPLACE_BUTTON_ID.clone());
+                    let filename = filename.clone();
+                    let path = tab_path.join(&filename);
+                    let location = self.tab.location.clone();
+                    let request = self.path_requests.start();
+                    let id = request.id();
+                    return Task::perform(
+                        async move {
+                            let kind = request
+                                .run(&Location::Path(path.clone()), "chooser-save", move || {
+                                    PathKind::read(&path)
+                                })
+                                .await;
+                            (location, filename, kind)
+                        },
+                        move |(location, filename, kind)| {
+                            cosmic::action::app(Message::SaveChecked(
+                                id, location, filename, replace, kind,
+                            ))
+                        },
+                    );
+                }
+            }
+            Message::SaveChecked(id, location, filename, replace, kind) => {
+                if self.path_requests.complete(id)
+                    && self.tab.location == location
+                    && self.dialog_pages.is_empty()
+                    && matches!(&self.flags.kind, DialogKind::SaveFile { filename: current } if current == &filename)
+                    && let Some(tab_path) = location.path_opt()
+                {
+                    let path = tab_path.join(&filename);
+                    match kind {
+                        Some(PathKind::Directory) => {
+                            return self.update(Message::TabMessage(tab::Message::Location(
+                                Location::Path(path),
+                            )));
+                        }
+                        Some(PathKind::File) if !replace => {
+                            self.dialog_pages
+                                .push_back(DialogPage::Replace { location, filename });
+                            return widget::button::focus(REPLACE_BUTTON_ID.clone());
+                        }
+                        Some(PathKind::File | PathKind::Missing) => {
+                            self.result_opt = Some(DialogResult::Open(vec![path]));
+                            return window::close(self.flags.window_id);
+                        }
+                        Some(PathKind::Unavailable(error)) => {
+                            self.dialog_pages.push_back(DialogPage::PathError(error))
+                        }
+                        None => {}
                     }
-                    self.result_opt = Some(DialogResult::Open(vec![path]));
-                    return window::close(self.flags.window_id);
                 }
             }
             Message::ScrollTab(scroll_speed) => {
@@ -1776,30 +2009,46 @@ impl Application for App {
                 )));
             }
             Message::SearchActivate => {
-                let mut tasks = vec![];
-
-                if self.search_get().is_none() {
-                    tasks.push(self.search_set(Some(String::new())));
-                } else {
-                    tasks.push(widget::text_input::focus(self.search_id.clone()));
+                if self.search_get().is_some() {
+                    self.search_focused = true;
+                    return widget::text_input::focus(self.search_id.clone());
                 }
-
-                return Task::batch(tasks);
+                let location = self.tab.location.clone();
+                return tab::capture_search_focus().map(move |focused| {
+                    cosmic::action::app(Message::SearchActivateWithFocus(location.clone(), focused))
+                });
+            }
+            Message::SearchActivateWithFocus(location, focused) => {
+                if self.tab.location == location
+                    && self.search_get().is_none()
+                    && self.tab.location.search_scope().is_some()
+                {
+                    self.tab.remember_search_origin(focused);
+                    return self.search_set(Some(String::new()));
+                }
             }
             Message::SearchClear => {
                 self.search_composing = false;
                 return self.search_set(None);
             }
             Message::SearchInput(input) => {
-                return self.search_set(Some(input));
+                let task = self.search_set(Some(input));
+                self.tab.trace_search_input();
+                return task;
             }
             Message::SearchSubmit => {
                 if !self.search_composing {
                     return self.update(Message::TabMessage(tab::Message::SearchSubmit));
                 }
             }
-            Message::SearchPreedit(active) => {
-                self.search_composing = active && self.search_get().is_some();
+            Message::SearchInputFocus(focused) => {
+                self.search_focused = focused && self.search_get().is_some();
+            }
+            Message::SearchPreedit(window, active) => {
+                if self.flags.window_id == window {
+                    self.search_composing =
+                        active && self.search_focused && self.search_get().is_some();
+                }
             }
             Message::RevealInParent => {
                 if let Some(path) = self
@@ -1841,6 +2090,7 @@ impl Application for App {
                             commands.push(self.update(Message::from(action.message())));
                         }
                         tab::Command::ChangeLocation(_tab_title, _tab_path, selection_paths) => {
+                            self.path_requests.cancel();
                             self.initial_path_fallback = None;
                             commands.push(Task::batch([
                                 self.update_watcher(),
@@ -1950,7 +2200,9 @@ impl Application for App {
                         self.tab.select_paths(selection_paths);
                     }
 
-                    let focus = if let DialogKind::SaveFile { filename } = &self.flags.kind {
+                    let focus = if let Some(id) = self.tab.take_search_return_focus() {
+                        iced::runtime::task::widget(operation::focusable::focus(id))
+                    } else if let DialogKind::SaveFile { filename } = &self.flags.kind {
                         Task::batch([
                             widget::text_input::focus(self.filename_id.clone()),
                             widget::text_input::select_until_last(
@@ -2023,6 +2275,8 @@ impl Application for App {
                         .id(self.search_id.clone())
                         .on_clear(Message::SearchClear)
                         .on_input(Message::SearchInput)
+                        .on_focus(Message::SearchInputFocus(true))
+                        .on_unfocus(Message::SearchInputFocus(false))
                         .on_submit(|_| Message::SearchSubmit),
                 )
                 .padding(space_xxs),
@@ -2067,12 +2321,12 @@ impl Application for App {
                     event::Status::Captured => None,
                 },
                 Event::InputMethod(cosmic::iced::core::input_method::Event::Preedit(text, _)) => {
-                    Some(Message::SearchPreedit(!text.is_empty()))
+                    Some(Message::SearchPreedit(window_id, !text.is_empty()))
                 }
                 Event::InputMethod(
                     cosmic::iced::core::input_method::Event::Commit(_)
                     | cosmic::iced::core::input_method::Event::Closed,
-                ) => Some(Message::SearchPreedit(false)),
+                ) => Some(Message::SearchPreedit(window_id, false)),
                 Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
                     Some(Message::ModifiersChanged(modifiers))
                 }
@@ -2211,5 +2465,95 @@ impl Application for App {
         }));
 
         Subscription::batch(subscriptions)
+    }
+}
+
+#[cfg(test)]
+mod path_validation_tests {
+    use super::*;
+
+    fn save_chooser(path: &Path) -> App {
+        App::init(
+            Core::default(),
+            Flags {
+                kind: DialogKind::SaveFile {
+                    filename: "previous".into(),
+                },
+                path_opt: Some(path.to_owned()),
+                window_id: window::Id::unique(),
+                config_handler: None,
+                config: Config::default(),
+                state_handler: None,
+                state: State::default(),
+            },
+        )
+        .0
+    }
+
+    #[test]
+    fn late_folder_check_does_not_enable_creation_for_a_new_name() -> std::io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let parent = fixture.path().to_owned();
+        let mut app = save_chooser(&parent);
+        let _ = app.update(Message::NewFolder);
+        let _ = app.update(Message::FolderName("previous".into()));
+        let previous = app.path_requests.start().id();
+        let _ = app.update(Message::FolderName("current".into()));
+        let _ = app.update(Message::FolderNameChecked(
+            previous,
+            parent,
+            "previous".into(),
+            Some(PathKind::Missing),
+        ));
+
+        assert!(
+            matches!(app.dialog_pages.front(), Some(DialogPage::NewFolder { name, kind: None, .. }) if name == "current")
+        );
+        let _ = app.update(Message::DialogComplete);
+        assert!(app.dialog_pages.front().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn late_save_check_cannot_show_confirmation_for_a_previous_filename() -> std::io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut app = save_chooser(fixture.path());
+        let location = app.tab.location.clone();
+        let request = app.path_requests.start();
+        let _ = app.update(Message::Filename("current".into()));
+        let _ = app.update(Message::SaveChecked(
+            request.id(),
+            location,
+            "previous".into(),
+            false,
+            Some(PathKind::File),
+        ));
+
+        assert!(request.is_canceled());
+        assert!(app.dialog_pages.is_empty());
+        assert!(app.result_opt.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn chooser_escape_finishes_preedit_then_search_then_the_dialog() -> std::io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut app = save_chooser(fixture.path());
+        let window = app.flags.window_id;
+        let _ = app.search_set(Some("committed".into()));
+        let _ = app.update(Message::SearchPreedit(window, true));
+        assert!(app.search_composing);
+
+        let _ = app.on_escape();
+        assert_eq!(app.search_get(), Some("committed"));
+        assert!(app.result_opt.is_none());
+
+        let _ = app.on_escape();
+        assert!(app.search_get().is_none());
+        assert!(app.result_opt.is_none());
+
+        let _ = app.on_escape();
+        assert!(matches!(app.result_opt, Some(DialogResult::Cancel)));
+        Ok(())
     }
 }

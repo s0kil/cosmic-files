@@ -73,6 +73,7 @@ Saved search and workspace folder locators use the canonical path and its filesy
 - [ ] Compare regular browsing and search with Show Hidden off and on. Include both dotfiles and a folder's `.hidden` list.
 - [ ] Type one query, a second query, and the first again. Check that obsolete results never appear. Repeat while changing folders, while closing the tab, and in the file chooser.
 - [ ] Stop a broad search and a no-match search. Check that keyboard input remains usable and that a stopped or unavailable search has a distinct state from a completed zero-hit search.
+- [ ] Focus a file, open search, then press Escape and confirm focus returns to that file. Repeat in the file chooser and confirm a later Escape dismisses the chooser. With an input method active, cancel the preedit with Escape before leaving search.
 
 The local scanner tests create a synthetic, fixed-mtime tree and compare raw relative paths. The 222-match fixture checks the complete scanner candidate set. Displayed ordering and limits are tested at the result layer.
 
@@ -83,6 +84,18 @@ COSMIC_FILES_BENCH_COMMIT="$(git rev-parse HEAD)" \
 ```
 
 Run the benchmark from the source revision being measured and record any uncommitted diff. The Linux scanner benchmark emits a JSON line with 30 warmed repetitions, time to the first and exact candidates, scan completion, and time from a requested callback stop to scanner return. It includes process CPU and peak RSS, fixture and revision metadata, selected feature flags, and the fixture filesystem type. Keep these worker measurements separate from GUI traces. In GUI tests, record app dispatch and acknowledgement, first visible candidate, first visible exact hit, completion, Stop acknowledgement, and worker release as independent events. Record software paint separately where available. Use synthetic paths and queries in traces.
+
+The Linux GUI runner requires Xvfb, XClip, `dbus-run-session`, `findmnt`, Python with Xlib and Pillow, and Tesseract with English language data. It launches the supplied binary in a private X11 and D-Bus session with private XDG directories and a generated fixture. Run it from the repository root.
+
+```sh
+cargo build --locked --release --bin cosmic-files
+python3 scripts/measure-search-gui.py --binary target/release/cosmic-files \
+  --commit "$(git rev-parse HEAD)" --features default --output search-gui.json
+```
+
+Pass `--dirty` for a build with uncommitted changes. The runner reports result counts and 30 samples per query. It times the app's processed input, search acknowledgement, first result, first relevant result, and completion. It samples the X11 framebuffer separately and uses OCR to confirm the first observed result and expected filename. The configured frame polling interval limits paint timing precision. With `--trace-only`, the runner skips OCR and reports software frame changes without identifying painted filenames. The optional `--evidence` directory contains synthetic result crops. The JSON includes CPU, app peak and idle RSS, mount type, and whether Escape during debounce prevented the obsolete worker from starting.
+
+For an index comparison, build with `--features experimental-search-index` and run the same binary twice with `--features default experimental-search-index --noise 50000`. Use a different output file and add `--index` for the opt-in run. The opt-in run records snapshot coverage and rebuild time, verifies a cache hit, then renames and creates a match to check freshness. Both cases include a matching basename outside the selected fixture and verify that the result count excludes it.
 
 ### Large directories
 

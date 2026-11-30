@@ -91,16 +91,46 @@ struct Snapshot {
 impl Snapshot {
     fn still_valid(
         &self,
+        root: &Path,
         mount_boundaries: &HashSet<PathBuf>,
         running: &impl Fn() -> bool,
     ) -> bool {
-        *mount_boundaries == self.mount_boundaries
-            && self.directories.iter().all(|(path, stamp)| {
-                DirectoryStamp::read(path, running).as_ref() == Some(stamp)
-                    && running()
-                    && fs::read_dir(path).is_ok()
+        if *mount_boundaries != self.mount_boundaries || !self.paths_in_scope(root, running) {
+            return false;
+        }
+        self.directories.iter().all(|(path, stamp)| {
+            DirectoryStamp::read(path, running).as_ref() == Some(stamp)
+                && running()
+                && fs::read_dir(path).is_ok()
+        }) && running()
+    }
+
+    fn paths_in_scope(&self, root: &Path, running: &impl Fn() -> bool) -> bool {
+        let mut verified_parents = HashSet::with_capacity(self.directories.len());
+        for (path, _) in &self.directories {
+            // Direct traversal records the root first and visits parents before children.
+            if !running()
+                || (path != root
+                    && (!path
+                        .parent()
+                        .is_some_and(|parent| verified_parents.contains(parent))
+                        || path.file_name().is_none()))
+                || self.mount_boundaries.contains(path)
+                || !verified_parents.insert(path.as_path())
+            {
+                return false;
+            }
+        }
+        verified_parents.contains(root)
+            && self.paths.iter().all(|path| {
+                running()
+                    && path != root
+                    && path.file_name().is_some()
+                    && path
+                        .parent()
+                        .is_some_and(|parent| verified_parents.contains(parent))
+                    && !self.mount_boundaries.contains(path)
             })
-            && running()
     }
 }
 
@@ -226,7 +256,7 @@ pub(super) fn search(
 
     let old = SNAPSHOTS.lock().unwrap().get(root).cloned();
     if let Some(snapshot) = old {
-        if snapshot.still_valid(&search.mount_paths, running) {
+        if snapshot.still_valid(root, &search.mount_paths, running) {
             progress.source.set(SearchSource::Indexed {
                 entries: snapshot.paths.len(),
                 age_seconds: snapshot.verified_at.elapsed().as_secs(),
@@ -270,7 +300,7 @@ pub(super) fn search(
             excluded_mounts: progress.excluded_mounts.get(),
         };
         let current_mounts = crate::storage::nested_mount_paths(root, &resolved);
-        if snapshot.still_valid(&current_mounts, running) {
+        if snapshot.still_valid(root, &current_mounts, running) {
             log::trace!(
                 "search index rebuilt entries={} directories={} estimated_bytes={} elapsed={:?}",
                 snapshot.paths.len(),
@@ -517,6 +547,83 @@ mod tests {
             hits.into_keys().collect::<Vec<_>>(),
             [PathBuf::from("needle-direct")]
         );
+        assert!(!SNAPSHOTS.lock().unwrap().contains_key(&root));
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_scope_snapshot_paths_are_discarded_before_replay() -> std::io::Result<()> {
+        let _test = SNAPSHOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("selected");
+        let excluded = fixture.path().join("needle-excluded");
+        fs::create_dir(&root)?;
+        if eligible_root(&root, &|| true).is_none() {
+            return Ok(());
+        }
+        fs::write(root.join("needle-local"), "")?;
+        fs::write(&excluded, "")?;
+        assert_eq!(query(&root, "needle").1, SearchSource::DirectIndexRebuild);
+        {
+            let mut cache = SNAPSHOTS.lock().unwrap();
+            let snapshot = Arc::get_mut(cache.get_mut(&root).unwrap()).unwrap();
+            snapshot.paths.push(excluded);
+            snapshot.paths.push(root.join("../needle-excluded"));
+        }
+        let (outcome, source, hits) = query(&root, "needle");
+        assert_eq!(outcome, SearchOutcome::Complete);
+        assert_eq!(source, SearchSource::DirectIndexRebuild);
+        assert_eq!(
+            hits.into_keys().collect::<Vec<_>>(),
+            [PathBuf::from("needle-local")]
+        );
+        SNAPSHOTS.lock().unwrap().remove(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_rebuild_does_not_publish_a_snapshot_and_root_removal_discards_coverage()
+    -> std::io::Result<()> {
+        let _test = SNAPSHOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("selected");
+        fs::create_dir(&root)?;
+        if eligible_root(&root, &|| true).is_none() {
+            return Ok(());
+        }
+        fs::write(root.join("needle-before-stop"), "")?;
+        let outcome = search(
+            &root,
+            &SearchMatcher::new("needle"),
+            &|| true,
+            &mut |_, _| false,
+            &SearchProgress::default(),
+        );
+        assert_eq!(outcome, SearchOutcome::Stopped);
+        assert!(!SNAPSHOTS.lock().unwrap().contains_key(&root));
+
+        fs::rename(root.join("needle-before-stop"), root.join("needle-current"))?;
+        let (outcome, source, hits) = query(&root, "needle");
+        assert_eq!(outcome, SearchOutcome::Complete);
+        assert_eq!(source, SearchSource::DirectIndexRebuild);
+        assert_eq!(
+            hits.into_keys().collect::<Vec<_>>(),
+            [PathBuf::from("needle-current")]
+        );
+        assert!(matches!(
+            query(&root, "needle").1,
+            SearchSource::Indexed { .. }
+        ));
+
+        fs::rename(&root, fixture.path().join("removed"))?;
+        let (outcome, source, hits) = query(&root, "needle");
+        assert_eq!(outcome, SearchOutcome::Unavailable);
+        assert_eq!(source, SearchSource::IndexDegraded);
+        assert!(hits.is_empty());
         assert!(!SNAPSHOTS.lock().unwrap().contains_key(&root));
         Ok(())
     }

@@ -1,0 +1,13 @@
+--- a/src/widget/button/widget.rs
++++ b/src/widget/button/widget.rs
+@@ -842,7 +842,9 @@
+             }
+         }
+         #[cfg(feature = "a11y")]
+-        Event::A11y(_event_id, iced_accessibility::accesskit::ActionRequest { action, .. }) => {
++        Event::A11y(event_id, iced_accessibility::accesskit::ActionRequest { action, .. })
++            if iced_accessibility::IdEq::eq(event_id, &_id) =>
++        {
+             let state = state();
+             if let Some(on_press) = matches!(action, iced_accessibility::accesskit::Action::Click)
+                 .then_some(on_press)

@@ -1,0 +1,17 @@
+--- a/platforms/atspi-common/src/node.rs
++++ b/platforms/atspi-common/src/node.rs
+@@ -316,6 +316,14 @@
+         if state.is_modal() {
+             atspi_state.insert(State::Modal);
+         }
++        if let Some(expanded) = state.data().is_expanded() {
++            atspi_state.insert(State::Expandable);
++            atspi_state.insert(if expanded {
++                State::Expanded
++            } else {
++                State::Collapsed
++            });
++        }
+         if let Some(selected) = state.is_selected() {
+             if !state.is_disabled() {
+                 atspi_state.insert(State::Selectable);

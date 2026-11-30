@@ -5,6 +5,7 @@ These patches enable the accessibility tree and control interactions in the COSM
 - `iced-accesskit-tree-bridge.patch` publishes the widget tree and updates through the Winit AccessKit adapter.
 - `iced-sensor-a11y.patch` forwards accessibility nodes through Iced's Sensor wrapper so its child controls remain exposed.
 - `libcosmic-accesskit-button-target.patch` sends button actions to the addressed widget.
+- `libcosmic-modal-a11y.patch` exposes the active modal with its rendered layout so screen readers can reach it.
 - `libcosmic-tabs-and-dropdown-a11y.patch` exposes tab names and selection, plus dropdown values, expansion state, and actions.
 - `libcosmic-search-input-a11y.patch` exposes the name and text of non-secure search fields and supports accessibility focus.
 - `accesskit-atspi-expanded-state.patch` exposes expandable, collapsed, and expanded states on Linux.
@@ -18,6 +19,7 @@ git clone https://github.com/pop-os/libcosmic.git ../libcosmic
 git -C ../libcosmic checkout --detach be7937d5c2495d002311709d0e68c3f8f845265a
 git -C ../libcosmic submodule update --init --recursive
 git -C ../libcosmic apply "$PWD/patches/accessibility/libcosmic-accesskit-button-target.patch"
+git -C ../libcosmic apply "$PWD/patches/accessibility/libcosmic-modal-a11y.patch"
 git -C ../libcosmic apply "$PWD/patches/accessibility/libcosmic-tabs-and-dropdown-a11y.patch"
 git -C ../libcosmic apply "$PWD/patches/accessibility/libcosmic-search-input-a11y.patch"
 git -C ../libcosmic/iced apply "$PWD/patches/accessibility/iced-accesskit-tree-bridge.patch"

@@ -1,0 +1,69 @@
+--- a/src/widget/popover.rs
++++ b/src/widget/popover.rs
+@@ -37,6 +37,8 @@
+     popup: Option<Element<'a, Message, crate::Theme, Renderer>>,
+     position: Position,
+     on_close: Option<Message>,
++    #[cfg(feature = "a11y")]
++    popup_layout: Option<layout::Node>,
+ }
+ 
+ impl<'a, Message, Renderer> Popover<'a, Message, Renderer> {
+@@ -48,6 +50,8 @@
+             popup: None,
+             position: Position::Center,
+             on_close: None,
++            #[cfg(feature = "a11y")]
++            popup_layout: None,
+         }
+     }
+ 
+@@ -275,6 +279,8 @@
+                 position: self.position,
+                 pos: Point::new(translation.x, translation.y),
+                 modal: self.modal,
++                #[cfg(feature = "a11y")]
++                popup_layout: &mut self.popup_layout,
+             })))
+         } else {
+             self.content.as_widget_mut().overlay(
+@@ -310,6 +316,16 @@
+         state: &Tree,
+         p: mouse::Cursor,
+     ) -> iced_accessibility::A11yTree {
++        if self.modal
++            && let Some(popup) = &self.popup
++            && let Some(popup_layout) = &self.popup_layout
++        {
++            return popup.as_widget().a11y_nodes(
++                Layout::new(popup_layout),
++                &state.children[1],
++                p,
++            );
++        }
+         self.content
+             .as_widget()
+             .a11y_nodes(layout, content_tree(state), p)
+@@ -333,6 +349,8 @@
+     position: Position,
+     pos: Point,
+     modal: bool,
++    #[cfg(feature = "a11y")]
++    popup_layout: &'a mut Option<layout::Node>,
+ }
+ 
+ impl<Message, Renderer> overlay::Overlay<Message, crate::Theme, Renderer>
+@@ -383,7 +401,12 @@
+         position.x = position.x.round();
+         position.y = position.y.round();
+ 
+-        node.move_to(position)
++        let node = node.move_to(position);
++        #[cfg(feature = "a11y")]
++        if self.modal {
++            *self.popup_layout = Some(node.clone());
++        }
++        node
+     }
+ 
+     fn operate(

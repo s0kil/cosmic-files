@@ -70,8 +70,28 @@ pub fn mime_for_path(
 ) -> Mime {
     let path = path.as_ref();
     let mime_icon_cache = MIME_ICON_CACHE.lock().unwrap();
-    // Try the shared mime info cache first
-    let mut gb = mime_icon_cache.shared_mime_info.guess_mime_type();
+    let database = &mime_icon_cache.shared_mime_info;
+    if !remote
+        && metadata_opt.is_some_and(fs::Metadata::is_file)
+        && let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str)
+        && let [mime] = database.get_mime_types_from_file_name(name).as_slice()
+        && *mime != mime_guess::mime::APPLICATION_OCTET_STREAM
+    {
+        // xdg-mime chooses this exact name match before it uses content data.
+        // For files with ambiguous names, keep its full content classification.
+        return mime.clone();
+    }
+    guess_mime(database, path, metadata_opt, remote)
+}
+
+#[cfg(unix)]
+fn guess_mime(
+    database: &xdg_mime::SharedMimeInfo,
+    path: &Path,
+    metadata_opt: Option<&fs::Metadata>,
+    remote: bool,
+) -> Mime {
+    let mut gb = database.guess_mime_type();
     gb.zero_size(false);
     if remote {
         if let Some(file_name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
@@ -131,4 +151,52 @@ pub fn is_mime_subclass_of(mime_type: &Mime, base: &Mime) -> bool {
     mime_icon_cache
         .shared_mime_info
         .mime_type_subclass(mime_type, base)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filename_shortcut_preserves_content_and_special_type_resolution() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let png_header = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
+        for (name, data) in [
+            ("unlabelled", png_header.as_slice()),
+            ("looks-like.txt", png_header.as_slice()),
+            ("empty.txt", b""),
+            ("empty-unknown", b""),
+            ("conflicting.ts", b"<TS version=\"2.1\"></TS>"),
+            (
+                "example.desktop",
+                b"[Desktop Entry]\nName=Example\nType=Application\n",
+            ),
+            ("Makefile", b"all:\n\t@true\n"),
+        ] {
+            fs::write(directory.path().join(name), data)?;
+        }
+        fs::create_dir(directory.path().join("directory.png"))?;
+        std::os::unix::fs::symlink("unlabelled", directory.path().join("link.png"))?;
+
+        for entry in fs::read_dir(directory.path())? {
+            let path = entry?.path();
+            let entry_metadata = fs::symlink_metadata(&path)?;
+            let target_metadata = fs::metadata(&path)?;
+            for metadata in [Some(&entry_metadata), Some(&target_metadata), None] {
+                for remote in [false, true] {
+                    let expected = {
+                        let cache = MIME_ICON_CACHE.lock().unwrap();
+                        guess_mime(&cache.shared_mime_info, &path, metadata, remote)
+                    };
+                    assert_eq!(
+                        mime_for_path(&path, metadata, remote),
+                        expected,
+                        "{}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }

@@ -426,6 +426,7 @@ pub enum Message {
     ScrollTab(f32),
     ScrollToFocused,
     RestoreScrollAnchor,
+    PreviewViewportReady,
     SearchResults(Arc<SearchUpdate>),
     SearchRow(Arc<SearchRowKey>, SearchRowInteraction),
     SearchSubmit,
@@ -673,6 +674,7 @@ impl FolderFilter {
 struct SearchState {
     run: SearchRun,
     phase: SearchPhase,
+    root_unavailable: bool,
     source: SearchSource,
     matched: usize,
     excluded_mounts: usize,
@@ -730,6 +732,7 @@ impl SearchState {
         Some(Self {
             run: SearchRun::new(scope.clone(), term.clone(), *hidden, sizes, order),
             phase,
+            root_unavailable: false,
             source: SearchSource::Direct,
             matched: 0,
             excluded_mounts: 0,
@@ -769,6 +772,45 @@ struct VisibleItems {
 struct PlacedItems {
     order: Arc<[usize]>,
     layout: ItemLayout,
+}
+
+struct ListingUpdateTrace {
+    action: &'static str,
+    items: usize,
+    started: Instant,
+}
+
+impl ListingUpdateTrace {
+    fn start(message: &Message, modifiers: Modifiers, items: usize) -> Option<Self> {
+        if !log::log_enabled!(target: "cosmic_files::listing", log::Level::Trace) {
+            return None;
+        }
+        let action = match message {
+            Message::Click(_) if modifiers.contains(Modifiers::SHIFT) => "shift-click",
+            Message::Click(_) => "click",
+            Message::ClickRelease(_) => "release",
+            Message::Scroll(_) => "scroll",
+            Message::Resize(_) => "resize",
+            Message::Drag(_) => "drag-rectangle",
+            Message::DragEnd => "drag-end",
+            Message::Drop(_) => "drop",
+            Message::ContextAction(Action::Rename) => "rename",
+            Message::StorageMetadata(..) => "metadata-refresh",
+            _ => return None,
+        };
+        Some(Self {
+            action,
+            items,
+            started: Instant::now(),
+        })
+    }
+}
+
+impl Drop for ListingUpdateTrace {
+    fn drop(&mut self) {
+        log::trace!(target: "cosmic_files::listing", "listing phase=handler action={} items={} elapsed_us={}",
+            self.action, self.items, self.started.elapsed().as_micros());
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -813,17 +855,29 @@ pub struct Tab {
     sorted_items: RefCell<Option<SortedItems>>,
     visible_items: RefCell<Option<VisibleItems>>,
     placed_items: RefCell<Option<PlacedItems>>,
+    preview_layout_revision: Cell<u64>,
     pub dnd_hovered: Option<(Location, Instant)>,
     pub(crate) scrollable_id: widget::Id,
     widget_namespace: u64,
     select_focus: Option<usize>,
     select_range: Option<(usize, usize)>,
     clicked: Option<usize>,
-    selected_clicked: bool,
+    // Keep the validated selection available to a press and early motion that
+    // arrive in one widget event batch, before the app can rebuild the view.
+    drag_paths: Option<Arc<[PathBuf]>>,
+    drag_pressed_row: Option<usize>,
+    drag_listing_generation: u64,
     last_right_click: Option<usize>,
     search: Option<SearchState>,
     #[cfg(feature = "a11y")]
     search_status_id: widget::Id,
+    #[cfg(feature = "a11y")]
+    search_controls_id: widget::Id,
+    search_choice_ids: [widget::Id; 4],
+    #[cfg(feature = "a11y")]
+    file_pane_id: widget::Id,
+    #[cfg(feature = "a11y")]
+    column_heading_ids: [widget::Id; 4],
     pub(crate) dialog_item_filter: Option<Arc<DialogItemFilter>>,
     folder_filter: Option<FolderFilter>,
     folder_filter_id: widget::Id,
@@ -976,17 +1030,27 @@ impl Tab {
             sorted_items: RefCell::new(None),
             visible_items: RefCell::new(None),
             placed_items: RefCell::new(None),
+            preview_layout_revision: Cell::new(0),
             scrollable_id,
             widget_namespace: NEXT_WIDGET_NAMESPACE.fetch_add(1, AtomicOrdering::Relaxed),
             select_focus: None,
             select_range: None,
             clicked: None,
             dnd_hovered: None,
-            selected_clicked: false,
+            drag_paths: None,
+            drag_pressed_row: None,
+            drag_listing_generation: 0,
             last_right_click: None,
             search,
             #[cfg(feature = "a11y")]
             search_status_id: widget::Id::unique(),
+            #[cfg(feature = "a11y")]
+            search_controls_id: widget::Id::unique(),
+            search_choice_ids: std::array::from_fn(|_| widget::Id::unique()),
+            #[cfg(feature = "a11y")]
+            file_pane_id: widget::Id::unique(),
+            #[cfg(feature = "a11y")]
+            column_heading_ids: std::array::from_fn(|_| widget::Id::unique()),
             dialog_item_filter: None,
             folder_filter: None,
             folder_filter_id: widget::Id::unique(),
@@ -1015,6 +1079,9 @@ impl Tab {
     }
 
     pub(crate) fn invalidate_visible_order(&mut self) {
+        self.drag_paths = None;
+        self.drag_pressed_row = None;
+        self.drag_listing_generation = self.drag_listing_generation.wrapping_add(1);
         self.visible_items.get_mut().take();
         self.placed_items.get_mut().take();
     }
@@ -1142,7 +1209,54 @@ impl Tab {
         })
     }
 
+    fn capture_drag_paths(&mut self, single_index: Option<usize>) {
+        let paths: Arc<[PathBuf]> = if let Some(index) = single_index {
+            self.items_opt
+                .as_ref()
+                .and_then(|items| items.get(index))
+                .filter(|item| item.state.selected)
+                .and_then(Item::path_opt)
+                .cloned()
+                .into_iter()
+                .collect()
+        } else {
+            self.selected_items()
+                .filter_map(|item| item.path_opt().cloned())
+                .collect()
+        };
+        self.drag_paths = (!paths.is_empty()).then_some(paths);
+    }
+
+    fn drag_paths_for_press(&self, index: usize, modifiers: Modifiers) -> Option<Arc<[PathBuf]>> {
+        let item = self.items_opt.as_ref()?.get(index)?;
+        if !self.filter_allows_index(index)
+            || (!item.metadata.is_dir()
+                && matches!(&self.mode, Mode::Dialog(dialog) if dialog.is_dir()))
+        {
+            return None;
+        }
+        if self.drag_pressed_row == Some(index) {
+            return self.drag_paths.clone();
+        }
+
+        // A press and motion can arrive before the selection message is applied.
+        // Defer modifier gestures until the app has applied the actual range or toggle.
+        if self.mode.multiple() && modifiers.intersects(Modifiers::CTRL | Modifiers::SHIFT) {
+            return None;
+        }
+        if item.state.selected {
+            Some(self.drag_paths.clone().unwrap_or_else(|| {
+                self.selected_items()
+                    .filter_map(|item| item.path_opt().cloned())
+                    .collect()
+            }))
+        } else {
+            Some(Arc::from([item.path_opt()?.clone()]))
+        }
+    }
+
     pub fn select_all(&mut self) {
+        self.drag_paths = None;
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
                 item.state.selected = (self.config.show_hidden || !item.hidden)
@@ -1155,6 +1269,7 @@ impl Tab {
     }
 
     pub fn select_none(&mut self) -> bool {
+        self.drag_paths = None;
         self.select_focus = None;
         let mut had_selection = false;
         if let Some(ref mut items) = self.items_opt {
@@ -1169,6 +1284,7 @@ impl Tab {
     }
 
     pub fn select_name(&mut self, name: &str) {
+        self.drag_paths = None;
         self.select_focus = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
@@ -1188,6 +1304,7 @@ impl Tab {
     /// Selects the first item whose name starts with the given prefix (case-insensitive).
     /// Returns true if an item was selected.
     pub fn select_by_prefix(&mut self, prefix: &str) -> bool {
+        self.drag_paths = None;
         let prefix_lower = prefix.to_lowercase();
         let focus = self.select_focus.take();
 
@@ -1303,6 +1420,7 @@ impl Tab {
     }
 
     pub fn select_paths(&mut self, paths: Vec<PathBuf>) {
+        self.drag_paths = None;
         self.select_focus = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
@@ -1323,6 +1441,7 @@ impl Tab {
     }
 
     fn select_position(&mut self, row: usize, col: usize, mod_shift: bool) -> bool {
+        self.drag_paths = None;
         let mut start = (row, col);
         let mut end = (row, col);
         if mod_shift {
@@ -1380,6 +1499,7 @@ impl Tab {
     }
 
     pub fn select_rect(&mut self, rect: Rectangle, mod_ctrl: bool, mod_shift: bool) {
+        self.drag_paths = None;
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
                 if !Self::filter_allows_item(
@@ -1596,6 +1716,7 @@ impl Tab {
     }
 
     pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
+        self.drag_paths = None;
         if &self.location != location {
             self.saved_search_id = None;
         }
@@ -1795,13 +1916,9 @@ impl Tab {
     }
 
     pub(crate) fn has_unavailable_path_search(&self) -> bool {
-        self.search.as_ref().is_some_and(|search| {
-            matches!(search.run.location, SearchLocation::Path(_))
-                && matches!(
-                    search.phase,
-                    SearchPhase::Unavailable | SearchPhase::Inaccessible
-                )
-        })
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.root_unavailable)
     }
 
     pub(crate) fn search_status(&self) -> Option<SearchStatus> {
@@ -1841,6 +1958,7 @@ impl Tab {
                             .position(|option| *option == status.traversal),
                         move |index| Message::SearchTraversal(traversals[index]),
                     )
+                    .id(self.search_choice_ids[0].clone())
                     .into(),
                 );
                 fl!("search-by-name-in", location = path.display().to_string())
@@ -1871,6 +1989,7 @@ impl Tab {
                 orders.iter().position(|option| *option == status.order),
                 move |index| Message::SearchSort(orders[index]),
             )
+            .id(self.search_choice_ids[1].clone())
             .into(),
             widget::dropdown(
                 vec![
@@ -1888,6 +2007,7 @@ impl Tab {
                     })
                 },
             )
+            .id(self.search_choice_ids[2].clone())
             .into(),
             widget::dropdown(
                 vec![
@@ -1906,6 +2026,7 @@ impl Tab {
                     })
                 },
             )
+            .id(self.search_choice_ids[3].clone())
             .into(),
         ]);
 
@@ -1929,6 +2050,9 @@ impl Tab {
             }
             rows.into()
         };
+        #[cfg(feature = "a11y")]
+        let controls = mouse_area::MouseArea::new(controls)
+            .a11y_group(self.search_controls_id.clone(), fl!("search-options"));
 
         let message = match status.phase {
             SearchPhase::Idle => fl!("search-enter-filename"),
@@ -2091,6 +2215,7 @@ impl Tab {
             if let Some(previous) = &previous
                 && previous.run.location == search.run.location
             {
+                search.root_unavailable = previous.root_unavailable;
                 if search.phase != SearchPhase::Idle {
                     search.run.filter = previous.run.filter;
                 }
@@ -2136,7 +2261,25 @@ impl Tab {
         if !search.accepts(update) {
             return;
         }
-        if let Some(identity) = &update.directory_identity {
+        let observed_root = update.directory_identity.as_ref().filter(|observed| {
+            search
+                .run
+                .directory_identity
+                .as_ref()
+                .is_none_or(|expected| expected == *observed)
+        });
+        if matches!(search.run.location, SearchLocation::Path(_)) {
+            // A retry inherits the previous failure until this worker can read the expected root.
+            if matches!(
+                update.phase,
+                SearchPhase::Unavailable | SearchPhase::Inaccessible
+            ) {
+                search.root_unavailable = true;
+            } else if observed_root.is_some() {
+                search.root_unavailable = false;
+            }
+        }
+        if let Some(identity) = observed_root {
             self.directory_identity = Some(identity.clone());
             search.run.directory_identity = Some(identity.clone());
         }
@@ -2252,6 +2395,11 @@ impl Tab {
     }
 
     pub fn update(&mut self, message: Message, modifiers: Modifiers) -> Vec<Command> {
+        let _listing_trace = ListingUpdateTrace::start(
+            &message,
+            modifiers,
+            self.items_opt.as_ref().map_or(0, Vec::len),
+        );
         let mut commands = Vec::new();
         let mut cd = None;
         let mut history_i_opt = None;
@@ -2267,6 +2415,7 @@ impl Tab {
                 commands.push(Command::AutoScroll(auto_scroll));
             }
             Message::ClickRelease(click_i_opt) => {
+                self.drag_pressed_row = None;
                 let click_i_opt = click_i_opt.filter(|&index| self.filter_allows_index(index));
                 // Single click to open.
                 if !mod_ctrl && self.config.single_click {
@@ -2293,6 +2442,7 @@ impl Tab {
                     }
                 }
 
+                let mut selection_changed = false;
                 if click_i_opt != self.clicked.take()
                     && let Some(ref mut items) = self.items_opt
                 {
@@ -2301,16 +2451,23 @@ impl Tab {
                             if Some(i) == click_i_opt && item.state.selected {
                                 item.state.selected = false;
                                 self.select_range = None;
+                                selection_changed = true;
                             }
-                        } else if Some(i) != click_i_opt {
+                        } else if Some(i) != click_i_opt && item.state.selected {
                             item.state.selected = false;
+                            selection_changed = true;
                         }
                     }
                 }
+                if selection_changed && self.drag_paths.is_some() {
+                    self.capture_drag_paths(if mod_ctrl { None } else { click_i_opt });
+                }
             }
             Message::DragEnd => {
+                self.drag_pressed_row = None;
                 self.clicked = None;
             }
+            Message::PreviewViewportReady => {}
             Message::DoubleClick(click_i_opt) => {
                 let click_i_opt = click_i_opt.filter(|&index| self.filter_allows_index(index));
                 if let Some(clicked_item) = self
@@ -2335,7 +2492,8 @@ impl Tab {
             }
             Message::Click(click_i_opt) => {
                 let click_i_opt = click_i_opt.filter(|&index| self.filter_allows_index(index));
-                self.selected_clicked = false;
+                self.drag_pressed_row = click_i_opt;
+                let previous_drag_paths = self.drag_paths.take();
                 self.edit_location = None;
                 if click_i_opt.is_none() {
                     self.clicked = click_i_opt;
@@ -2364,17 +2522,7 @@ impl Tab {
                             // linearly selecting items doesn't work. Shift selecting
                             // file0 and file2 would select indices 0 to 2 when it should
                             // select indices 0 AND 2 from items_opt
-                            let indices: Vec<_> = self
-                                .column_sort()
-                                .map(|sorted| sorted.into_iter().map(|(i, _)| i).collect())
-                                .unwrap_or_else(|| {
-                                    let len = self
-                                        .items_opt
-                                        .as_deref()
-                                        .map(<[Item]>::len)
-                                        .unwrap_or_default();
-                                    (0..len).collect()
-                                });
+                            let indices = self.visible_indices().unwrap_or_default();
 
                             // Find the true indices for the min and max element w.r.t.
                             // a sorted tab.
@@ -2395,7 +2543,8 @@ impl Tab {
 
                             if let Some(ref mut items) = self.items_opt {
                                 for index in indices
-                                    .into_iter()
+                                    .iter()
+                                    .copied()
                                     .skip(min_real)
                                     .take(max_real - min_real + 1)
                                 {
@@ -2413,40 +2562,50 @@ impl Tab {
                         }
                         self.clicked = click_i_opt;
                         self.select_focus = click_i_opt;
-                        self.selected_clicked = true;
+                        self.capture_drag_paths(None);
                     }
                 } else {
                     let dont_unset = mod_ctrl
-                        || self.column_sort().is_some_and(|l| {
-                            l.iter()
-                                .any(|&(e_i, e)| Some(e_i) == click_i_opt && e.state.selected)
+                        || self.items_opt.as_ref().is_some_and(|items| {
+                            click_i_opt
+                                .and_then(|index| items.get(index))
+                                .is_some_and(|item| {
+                                    item.state.selected && (self.config.show_hidden || !item.hidden)
+                                })
                         });
+                    let mut selection_click = None;
                     if let Some(ref mut items) = self.items_opt {
-                        for (i, item) in items.iter_mut().enumerate() {
-                            if Some(i) == click_i_opt {
-                                // Filter out selection if it does not match dialog kind
-                                if let Mode::Dialog(dialog) = &self.mode {
-                                    let item_is_dir = item.metadata.is_dir();
-                                    if item_is_dir != dialog.is_dir() {
-                                        // Allow selecting folder if dialog is for files to make it
-                                        // possible to double click
-                                        //TODO: clear any other selection when selecting a folder
-                                        if !item_is_dir {
-                                            continue;
-                                        }
-                                    }
+                        if !dont_unset {
+                            for (i, item) in items.iter_mut().enumerate() {
+                                if Some(i) != click_i_opt && item.state.selected {
+                                    self.clicked = click_i_opt;
+                                    item.state.selected = false;
                                 }
-                                if !item.state.selected {
+                            }
+                        }
+                        if let Some(i) = click_i_opt
+                            && let Some(item) = items.get_mut(i)
+                        {
+                            // Filter out selection if it does not match dialog kind
+                            let can_select = item.metadata.is_dir()
+                                || !matches!(&self.mode, Mode::Dialog(dialog) if dialog.is_dir());
+                            if can_select {
+                                let already_selected = item.state.selected;
+                                if !already_selected {
                                     self.clicked = click_i_opt;
                                     item.state.selected = true;
                                 }
                                 self.select_range = Some((i, i));
                                 self.select_focus = click_i_opt;
-                                self.selected_clicked = true;
-                            } else if !dont_unset && item.state.selected {
-                                self.clicked = click_i_opt;
-                                item.state.selected = false;
+                                selection_click = Some((i, already_selected));
                             }
+                        }
+                    }
+                    if let Some((index, already_selected)) = selection_click {
+                        if dont_unset && already_selected && previous_drag_paths.is_some() {
+                            self.drag_paths = previous_drag_paths;
+                        } else {
+                            self.capture_drag_paths((!dont_unset).then_some(index));
                         }
                     }
                 }
@@ -2458,6 +2617,9 @@ impl Tab {
                 let show_hidden_changed = self.config.show_hidden != config.show_hidden;
                 self.config = config;
                 self.config.view = view;
+                if show_hidden_changed {
+                    self.invalidate_visible_order();
+                }
                 if military_time_changed {
                     self.date_time_formatter = date_time_formatter(self.config.military_time);
                     self.time_formatter = time_formatter(self.config.military_time);
@@ -2496,6 +2658,7 @@ impl Tab {
                 commands.push(Command::RunContextAction(action));
             }
             Message::RightClickBackground => {
+                self.drag_paths = None;
                 self.edit_location = None;
 
                 //TODO: hack for clearing selecting when right clicking empty space
@@ -3192,6 +3355,7 @@ impl Tab {
                 if mod_ctrl || mod_shift {
                     self.update(Message::Click(click_i_opt), modifiers);
                 }
+                self.drag_paths = None;
                 if let Some(ref mut items) = self.items_opt
                     && !click_i_opt
                         .is_some_and(|click_i| items.get(click_i).is_some_and(|x| x.state.selected))
@@ -3208,8 +3372,10 @@ impl Tab {
                 if !self.filter_allows_index(click_i) {
                     return commands;
                 }
+                self.drag_paths = None;
                 if mod_ctrl || mod_shift {
                     self.update(Message::Click(Some(click_i)), modifiers);
+                    self.drag_paths = None;
                 } else {
                     if let Some(ref mut items) = self.items_opt {
                         for (i, item) in items.iter_mut().enumerate() {
@@ -3929,6 +4095,8 @@ impl Tab {
             order: order.clone(),
             layout,
         }));
+        self.preview_layout_revision
+            .set(self.preview_layout_revision.get().wrapping_add(1));
         log::trace!(
             "listing phase=geometry items={} view_us={}",
             order.len(),
@@ -4483,11 +4651,15 @@ impl Tab {
                 .class(theme::Button::Text)
                 .on_press(Message::ToggleSort(column));
             #[cfg(feature = "a11y")]
-            let heading = heading.name(match direction {
-                Some(true) => fl!("sort-column-ascending", column = name),
-                Some(false) => fl!("sort-column-descending", column = name),
-                None => name,
-            });
+            let heading = {
+                let id = self.column_heading_ids[column as usize].clone();
+                let heading = heading.id(id.clone()).name(match direction {
+                    Some(true) => fl!("sort-column-ascending", column = name),
+                    Some(false) => fl!("sort-column-descending", column = name),
+                    None => name,
+                });
+                mouse_area::MouseArea::new(heading).a11y_column_header(id, direction)
+            };
             heading.into()
         };
 
@@ -4797,8 +4969,9 @@ impl Tab {
         .into()
     }
 
-    pub fn grid_view(
+    fn grid_view(
         &self,
+        drag_row: &mouse_area::NativeDragRow,
     ) -> (
         Option<Element<'static, Message>>,
         Element<'_, Message>,
@@ -4902,7 +5075,23 @@ impl Tab {
                 let (row, col) = item.state.pos_opt.get().expect("grid item placed");
                 let row_elements = &mut grid_elements[row - rendered.start];
                 if viewport_rows.contains(&row) {
-                    //TODO: one focus group per grid item (needs custom widget)
+                    let name_button = widget::button::custom(widget::tooltip(
+                        Item::grid_display_name(&item.display_name),
+                        widget::text::body(&item.name),
+                        widget::tooltip::Position::Bottom,
+                    ))
+                    .id(item.state.button_id.clone())
+                    .padding([0, space_xxxs])
+                    .class(button_style(
+                        item.state.selected,
+                        item.state.highlighted,
+                        item.state.cut,
+                        true,
+                        true,
+                        matches!(self.mode, Mode::Desktop),
+                    ));
+                    #[cfg(feature = "a11y")]
+                    let name_button = name_button.name(item.name.clone());
                     let buttons: Vec<Element<Message>> = vec![
                         widget::button::custom(
                             widget::icon::icon(item.icon_handle_grid.clone())
@@ -4919,36 +5108,24 @@ impl Tab {
                             false,
                         ))
                         .into(),
-                        widget::tooltip(
-                            widget::button::custom(Item::grid_display_name(&item.display_name))
-                                .id(item.state.button_id.clone())
-                                .padding([0, space_xxxs])
-                                .class(button_style(
-                                    item.state.selected,
-                                    item.state.highlighted,
-                                    item.state.cut,
-                                    true,
-                                    true,
-                                    matches!(self.mode, Mode::Desktop),
-                                )),
-                            widget::text::body(&item.name),
-                            widget::tooltip::Position::Bottom,
-                        )
-                        .into(),
+                        name_button.into(),
                     ];
 
                     let mut column = widget::column::with_capacity(buttons.len())
                         .align_x(Alignment::Center)
                         .height(Length::Fixed(item_height as f32))
                         .width(Length::Fixed(item_width as f32));
-                    for button in buttons {
-                        column = column.push(
-                            mouse_area::MouseArea::new(button)
-                                .on_right_press_no_capture()
-                                .on_right_press(move |point_opt| {
-                                    Message::RightClick(point_opt, Some(i))
-                                }),
-                        );
+                    for (_index, button) in buttons.into_iter().enumerate() {
+                        let button = mouse_area::MouseArea::new(button);
+                        #[cfg(feature = "a11y")]
+                        let button = if _index == 0 {
+                            button.a11y_decorative()
+                        } else {
+                            button
+                        };
+                        column = column.push(button.on_right_press_no_capture().on_right_press(
+                            move |point_opt| Message::RightClick(point_opt, Some(i)),
+                        ));
                     }
 
                     let column: Element<Message> =
@@ -4965,7 +5142,16 @@ impl Tab {
                         drag_e_i = drag_e_i.max(col);
                         drag_s_i = drag_s_i.max(row);
                     }
-                    let mouse_area = crate::mouse_area::MouseArea::new(column)
+                    let mouse_area = crate::mouse_area::MouseArea::new(column);
+                    let mouse_area = if item.path_opt().is_some() {
+                        mouse_area.native_drag_row(drag_row, i)
+                    } else {
+                        mouse_area
+                    };
+                    #[cfg(feature = "a11y")]
+                    let mouse_area = mouse_area
+                        .a11y_selection(item.state.button_id.clone(), item.state.selected);
+                    let mouse_area = mouse_area
                         .on_press(move |_| Message::Click(Some(i)))
                         .on_double_click(move |_| Message::DoubleClick(Some(i)))
                         .on_release(move |_| Message::ClickRelease(Some(i)))
@@ -5019,7 +5205,7 @@ impl Tab {
             );
         }
 
-        let drag_list = (!dnd_items.is_empty()).then(|| {
+        let drag_list = (self.drag_paths.is_some() && !dnd_items.is_empty()).then(|| {
             let mut dnd_grid = widget::grid()
                 .column_spacing(column_spacing)
                 .row_spacing(grid_spacing)
@@ -5133,8 +5319,9 @@ impl Tab {
         Some(parent.display().to_string())
     }
 
-    pub fn list_view(
+    fn list_view(
         &self,
+        drag_row: &mouse_area::NativeDragRow,
     ) -> (
         Option<Element<'static, Message>>,
         Element<'_, Message>,
@@ -5360,7 +5547,7 @@ impl Tab {
                             })
                         })
                     });
-                    let button = |row: Element<'static, Message>| {
+                    let button = |row: Element<'static, Message>, interactive: bool| {
                         let button = widget::button::custom(row)
                             .width(Length::Fill)
                             .id(item.state.button_id.clone())
@@ -5396,6 +5583,11 @@ impl Tab {
                         let exit = SearchRowInteraction::Unhighlight.target(key.as_ref(), i);
                         let right_key = key.clone();
                         let mouse_area = crate::mouse_area::MouseArea::new(button);
+                        let mouse_area = if interactive && item.path_opt().is_some() {
+                            mouse_area.native_drag_row(drag_row, i)
+                        } else {
+                            mouse_area
+                        };
                         #[cfg(feature = "a11y")]
                         let mouse_area = mouse_area
                             .a11y_selection(item.state.button_id.clone(), item.state.selected);
@@ -5425,6 +5617,7 @@ impl Tab {
                             widget::tooltip::Position::Bottom,
                         )
                         .into(),
+                        true,
                     );
                     let button_row: Element<_> = if item.metadata.is_dir()
                         && let Some(location) = item.location_opt.as_ref()
@@ -5434,9 +5627,9 @@ impl Tab {
                         button_row.into()
                     };
 
-                    if item.state.selected {
+                    if self.drag_paths.is_some() && item.state.selected {
                         drag_items.push(
-                            widget::container(button(make_row().into()))
+                            widget::container(button(make_row().into(), false))
                                 .width(Length::Shrink)
                                 .into(),
                         );
@@ -5520,67 +5713,80 @@ impl Tab {
         } else {
             self.config.view
         };
+        let drag_row = mouse_area::NativeDragRow::default();
         let (drag_list, mut item_view, can_scroll) = match view {
-            View::Grid => self.grid_view(),
-            View::List => self.list_view(),
+            View::Grid => self.grid_view(&drag_row),
+            View::List => self.list_view(&drag_row),
         };
         item_view = widget::container(item_view).width(Length::Fill).into();
-        let files = self
-            .items_opt
-            .as_ref()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        if item.state.selected {
-                            item.path_opt().cloned()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Box<[PathBuf]>>()
-            })
-            .unwrap_or_default();
-        let item_view = DndSource::<Message, ClipboardCopy>::with_id(
-            item_view,
-            Id::new(format!("tab-{}-drag-source", self.widget_namespace)),
-        );
-        let item_view = if matches!(self.location, Location::Search(..)) {
-            // File drag MIME data carries paths alone. Search results need a
-            // source identity check before they can be moved or trashed.
-            item_view.action(DndAction::Copy)
+        let drag_id = Id::new(format!("tab-{}-drag-source", self.widget_namespace));
+        let item_view = DndSource::<Message, ClipboardCopy>::with_id(item_view, drag_id.clone());
+        let action = if matches!(self.location, Location::Search(..)) {
+            DndAction::Copy
         } else {
-            item_view
+            DndAction::Copy | DndAction::Move
         };
+        let drag_list = drag_list.map(RcElementWrapper::new);
 
-        let item_view = match drag_list {
-            Some(drag_list) if self.selected_clicked => {
-                let drag_list = RcElementWrapper::new(drag_list);
-                item_view
-                    .drag_content(move || {
-                        ClipboardCopy::new(crate::clipboard::ClipboardKind::Copy, &files)
-                    })
-                    .drag_icon(move |_| {
-                        let state: tree::State = Widget::<Message, _, _>::state(&drag_list);
-                        (
-                            Element::from(drag_list.clone()).map(|_m| ()),
-                            state,
-                            match view {
-                                // offset by grid padding so that we grab the top left corner of the item in the drag grid.
+        let tab_location = self.location.clone();
+        let mouse_area = mouse_area::MouseArea::new(item_view)
+            .native_drag(
+                drag_row,
+                self.drag_listing_generation,
+                *modifiers,
+                move |index, press_modifiers, clipboard, bounds, offset| {
+                    let Some(files) = self
+                        .drag_paths_for_press(index, press_modifiers)
+                        .filter(|paths| !paths.is_empty())
+                    else {
+                        return false;
+                    };
+                    log::trace!(target: "cosmic_files::listing", "listing phase=drag-start files={}", files.len());
+                    // Register the source on the mounted widget and start only after a row press.
+                    let mut source = DndSource::<Message, ClipboardCopy>::with_id(
+                        space::vertical(),
+                        drag_id.clone(),
+                    )
+                    .action(action)
+                    .drag_content(move || ClipboardCopy::new(ClipboardKind::Copy, files.iter()));
+                    if let Some(drag_list) = drag_list.clone().filter(|_| {
+                        self.items_opt
+                            .as_ref()
+                            .and_then(|items| items.get(index))
+                            .is_some_and(|item| item.state.selected)
+                    }) {
+                        source = source.drag_icon(move |_| {
+                            let state: tree::State = Widget::<Message, _, _>::state(&drag_list);
+                            let offset = match view {
                                 View::Grid => Vector::new(
                                     f32::from(space_xxs).mul_add(-3.0, -f32::from(space_xxxs)),
                                     -4. * f32::from(space_xxxs),
                                 ),
                                 View::List => Vector::ZERO,
-                            },
-                        )
-                    })
-            }
-            _ => item_view,
-        };
-
-        let tab_location = self.location.clone();
-        let mouse_area = mouse_area::MouseArea::new(item_view)
+                            };
+                            (Element::from(drag_list.clone()).map(|_| ()), state, offset)
+                        });
+                    } else if let Some(item) =
+                        self.items_opt.as_ref().and_then(|items| items.get(index))
+                    {
+                        let icon = item.icon_handle_list.clone();
+                        let label = item.display_name.clone();
+                        source = source.drag_icon(move |_| {
+                            let drag_row = widget::row::with_children(vec![
+                                widget::icon::icon(icon.clone()).into(),
+                                widget::text::body(label.clone()).into(),
+                            ])
+                            .align_y(Alignment::Center)
+                            .spacing(space_xxs);
+                            let state = Widget::<(), _, _>::state(&drag_row);
+                            (drag_row.into(), state, Vector::ZERO)
+                        });
+                    }
+                    source.start_dnd(clipboard, bounds, offset);
+                    true
+                },
+                Message::DragEnd,
+            )
             .on_press(move |_point_opt| Message::Click(None))
             .on_release(|_| Message::ClickRelease(None))
             .on_resize(Message::Resize)
@@ -5605,6 +5811,11 @@ impl Tab {
         } else {
             mouse_area.into()
         };
+        // Subscriptions can be collected before the responsive view repopulates
+        // row geometry. Wake them again after the new placement is visible.
+        let items_area = cosmic::iced::widget::sensor(items_area)
+            .key(self.preview_layout_revision.get())
+            .on_show(|_| Message::PreviewViewportReady);
         let restore_anchor = self.pending_scroll_anchor.is_some()
             && self.items_opt.is_some()
             && self.search.as_ref().is_none_or(|search| {
@@ -6023,7 +6234,12 @@ impl Tab {
         };
 
         #[cfg(feature = "a11y")]
-        return crate::accessible_responsive::responsive(view);
+        return mouse_area::MouseArea::new(crate::accessible_responsive::responsive(view))
+            .a11y_group(
+                self.file_pane_id.clone(),
+                fl!("file-pane", title = self.title()),
+            )
+            .into();
         #[cfg(not(feature = "a11y"))]
         widget::responsive(view).into()
     }
@@ -6999,7 +7215,7 @@ mod tests {
         let scope = SearchLocation::Path(PathBuf::from("/search-root"));
         let location = Location::Search(scope, "name".into(), false, Instant::now());
         let mut tab = Tab::new(
-            location,
+            location.clone(),
             TabConfig::default(),
             ThumbCfg::default(),
             None,
@@ -7013,6 +7229,8 @@ mod tests {
             (SearchPhase::Partial, false),
             (SearchPhase::Stopped, false),
         ] {
+            tab.change_location(&Location::Path(PathBuf::from("/another-root")), None);
+            tab.change_location(&location, None);
             tab.update(Message::SearchSubmit, Modifiers::empty());
             assert_eq!(tab.search_status().unwrap().phase, SearchPhase::Scanning);
             let generation = tab.search.as_ref().unwrap().run.generation;
@@ -7044,6 +7262,99 @@ mod tests {
         tab.change_location(&recents, None);
         tab.search.as_mut().unwrap().phase = SearchPhase::Unavailable;
         assert!(!tab.has_unavailable_path_search());
+    }
+
+    #[test]
+    fn unavailable_path_search_blocks_location_actions_until_retry_verifies_the_root()
+    -> io::Result<()> {
+        use super::{SearchPhase, SearchSource, SearchUpdate};
+        use crate::location::SearchLocation;
+        use crate::storage::DirectoryIdentity;
+        use std::time::Instant;
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("search-root");
+        fs::create_dir(&root)?;
+        let identity = |path: &PathBuf| {
+            DirectoryIdentity::from_metadata(path, &path.metadata().unwrap()).unwrap()
+        };
+        let expected = identity(&root);
+        let original_folder = fixture.path().join("original");
+        fs::rename(&root, &original_folder)?;
+        fs::create_dir(&root)?;
+        let replacement = identity(&root);
+        assert_ne!(expected, replacement);
+
+        let location = |term: &str| {
+            Location::Search(
+                SearchLocation::Path(root.clone()),
+                term.into(),
+                false,
+                Instant::now(),
+            )
+        };
+        let mut tab = Tab::new(
+            location("first"),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        let generation = |tab: &Tab| tab.search.as_ref().unwrap().run.generation;
+        let deliver = |tab: &mut Tab, generation, phase, directory_identity| {
+            tab.apply_search_update(&SearchUpdate {
+                generation,
+                phase,
+                source: SearchSource::Direct,
+                rows: Vec::new(),
+                matched: 0,
+                excluded_mounts: 0,
+                has_more: false,
+                directory_identity,
+            });
+        };
+        tab.directory_identity = Some(expected.clone());
+        tab.update(Message::SearchSubmit, Modifiers::empty());
+        let original = generation(&tab);
+        deliver(&mut tab, original, SearchPhase::Unavailable, None);
+        assert!(tab.has_unavailable_path_search());
+
+        tab.update(Message::SearchSubmit, Modifiers::empty());
+        assert_eq!(tab.search_status().unwrap().phase, SearchPhase::Scanning);
+        deliver(
+            &mut tab,
+            original,
+            SearchPhase::Complete,
+            Some(expected.clone()),
+        );
+        assert!(tab.has_unavailable_path_search());
+        tab.update(Message::SearchStop, Modifiers::empty());
+        assert!(tab.has_unavailable_path_search());
+
+        tab.change_location(&location(""), None);
+        assert!(tab.has_unavailable_path_search());
+        tab.change_location(&location("edited"), None);
+        let retry = generation(&tab);
+        deliver(&mut tab, retry, SearchPhase::Scanning, Some(replacement));
+        assert!(tab.has_unavailable_path_search());
+        assert_eq!(tab.directory_identity.as_ref(), Some(&expected));
+
+        fs::remove_dir(&root)?;
+        fs::rename(original_folder, &root)?;
+        assert_eq!(identity(&root), expected);
+        deliver(
+            &mut tab,
+            retry,
+            SearchPhase::Scanning,
+            Some(expected.clone()),
+        );
+        assert!(!tab.has_unavailable_path_search());
+        deliver(&mut tab, retry, SearchPhase::Inaccessible, Some(expected));
+        assert!(tab.has_unavailable_path_search());
+        tab.change_location(&Location::Path(fixture.path().to_path_buf()), None);
+        assert!(!tab.has_unavailable_path_search());
+        Ok(())
     }
 
     #[test]
@@ -7345,6 +7656,63 @@ mod tests {
         let reversed = tab.sorted_indices().unwrap();
         assert_eq!(sorted[0], reversed[1]);
         assert!(!Arc::ptr_eq(&sorted, &reversed));
+        Ok(())
+    }
+
+    #[test]
+    fn drag_payload_tracks_preselection_across_release_and_is_invalidated_by_replacement()
+    -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path().to_owned();
+        let paths = [
+            directory.join("first"),
+            directory.join("middle"),
+            directory.join("third"),
+        ];
+        for path in &paths {
+            fs::write(path, [])?;
+        }
+        let mut tab = Tab::new(
+            Location::Path(directory.clone()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(scan_path(&directory, IconSizes::default()));
+        let indices = tab.visible_indices().unwrap();
+        let first = indices[0];
+        let third = indices[2];
+
+        tab.update(Message::Click(Some(first)), Modifiers::empty());
+        assert_eq!(tab.drag_paths.as_deref(), Some(&paths[..1]));
+        let selected = tab.drag_paths.clone().unwrap();
+        tab.update(Message::ClickRelease(Some(first)), Modifiers::empty());
+        assert!(std::sync::Arc::ptr_eq(
+            &selected,
+            tab.drag_paths.as_ref().unwrap()
+        ));
+        assert!(tab.clicked.is_none());
+
+        tab.update(Message::Click(Some(third)), Modifiers::CTRL);
+        assert_eq!(
+            tab.drag_paths.as_deref(),
+            Some(&[paths[0].clone(), paths[2].clone()][..])
+        );
+        tab.update(Message::DragEnd, Modifiers::empty());
+        assert!(tab.clicked.is_none());
+        assert_eq!(tab.drag_paths.as_ref().unwrap().len(), 2);
+
+        tab.update(Message::Click(Some(first)), Modifiers::empty());
+        tab.update(Message::ClickRelease(Some(first)), Modifiers::empty());
+        assert_eq!(tab.drag_paths.as_deref(), Some(&paths[..1]));
+        tab.update(Message::Click(Some(third)), Modifiers::SHIFT);
+        let captured = tab.drag_paths.clone().unwrap();
+        assert_eq!(captured.as_ref(), &paths);
+        tab.set_items(scan_path(&directory, IconSizes::default()));
+        assert!(tab.drag_paths.is_none());
+        assert_eq!(captured.as_ref(), &paths);
         Ok(())
     }
 

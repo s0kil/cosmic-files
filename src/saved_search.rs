@@ -284,11 +284,19 @@ impl SavedSearchEntry {
             search.query,
             search.root.path().display()
         );
-        if peers.any(|peer| {
-            peer.query == search.query
-                && peer.root.path().to_string_lossy() == search.root.path().to_string_lossy()
-        }) {
-            format!("{label} ({:016x})", search.id.0)
+        let mut collisions = peers
+            .filter(|peer| {
+                peer.query == search.query
+                    && peer.root.path().to_string_lossy() == search.root.path().to_string_lossy()
+            })
+            .peekable();
+        if collisions.peek().is_some() {
+            let number = 1 + collisions.filter(|peer| peer.id.0 < search.id.0).count();
+            crate::fl!(
+                "saved-search-collision-label",
+                number = number,
+                label = label
+            )
         } else {
             label
         }
@@ -455,15 +463,16 @@ mod tests {
     #[test]
     fn equal_saved_search_names_and_queries_have_distinct_sidebar_labels() -> anyhow::Result<()> {
         let fixture = tempfile::tempdir()?;
-        let first = SavedSearch::capture(
+        let mut first = SavedSearch::capture(
             "Budget".into(),
             fixture.path(),
             "filing".into(),
             false,
             SearchPreferences::default(),
         )?;
+        first.id = SavedSearchId(1);
         let mut second = first.clone();
-        second.id = SavedSearchId(first.id.0.wrapping_add(1));
+        second.id = SavedSearchId(2);
         second.preferences.traversal = SearchTraversal::CurrentFolder;
         let entries = [
             SavedSearchEntry::Ready(first),
@@ -472,8 +481,16 @@ mod tests {
         let first_label = entries[0].sidebar_label(&entries);
         let second_label = entries[1].sidebar_label(&entries);
         assert_ne!(first_label, second_label);
-        assert!(first_label.starts_with("Budget — filing"));
-        assert!(second_label.starts_with("Budget — filing"));
+        assert!(
+            first_label
+                .replace(['\u{2068}', '\u{2069}'], "")
+                .starts_with("1. Budget — filing")
+        );
+        assert!(
+            second_label
+                .replace(['\u{2068}', '\u{2069}'], "")
+                .starts_with("2. Budget — filing")
+        );
         Ok(())
     }
 

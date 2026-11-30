@@ -273,6 +273,16 @@ fn hidden_attribute(metadata: &Metadata) -> bool {
 
 #[cfg(feature = "gvfs")]
 pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconSizes) -> Item {
+    item_from_gvfs_info_for_scan(path, file_info, sizes, None)
+}
+
+#[cfg(feature = "gvfs")]
+pub(crate) fn item_from_gvfs_info_for_scan(
+    path: PathBuf,
+    file_info: gio::FileInfo,
+    sizes: IconSizes,
+    mime_time: Option<&mut std::time::Duration>,
+) -> Item {
     let file_name = file_info
         .attribute_as_string(gio::FILE_ATTRIBUTE_STANDARD_NAME)
         .unwrap_or_default();
@@ -299,7 +309,7 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
     } else {
         // ALWAYS assume we're remote for mime guessing here, since gvfs reading can be expensive
         // @todo - expose this as a config option?
-        let mime = mime_for_path(&path, None, true);
+        let mime = scan_mime_for_path(&path, None, true, mime_time);
 
         //TODO: clean this up, implement for trash
         let icon_name_opt = if mime == "application/x-desktop" {
@@ -368,7 +378,7 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
 pub fn item_from_search_item(search_item: SearchItem, sizes: IconSizes) -> Item {
     match search_item {
         SearchItem::Path(path, name, metadata) => {
-            item_from_entry_inner(path, name, metadata, None, sizes)
+            item_from_scanned_entry(path, name, metadata, None, sizes, None)
         }
         SearchItem::Trash(entry, size) => item_from_trash_entry(entry, size, sizes),
     }
@@ -380,25 +390,31 @@ pub fn item_from_entry(
     metadata: fs::Metadata,
     sizes: IconSizes,
 ) -> Item {
-    item_from_entry_inner(path, name, metadata, None, sizes)
+    item_from_scanned_entry(path, name, metadata, None, sizes, None)
 }
 
-pub(crate) fn item_from_symlink_entry(
+fn scan_mime_for_path(
+    path: &Path,
+    metadata: Option<&Metadata>,
+    remote: bool,
+    mime_time: Option<&mut std::time::Duration>,
+) -> Mime {
+    let Some(mime_time) = mime_time else {
+        return mime_for_path(path, metadata, remote);
+    };
+    let started = std::time::Instant::now();
+    let mime = mime_for_path(path, metadata, remote);
+    *mime_time += started.elapsed();
+    mime
+}
+
+pub(crate) fn item_from_scanned_entry(
     path: PathBuf,
     name: String,
     metadata: fs::Metadata,
-    link_metadata: fs::Metadata,
+    link_metadata: Option<fs::Metadata>,
     sizes: IconSizes,
-) -> Item {
-    item_from_entry_inner(path, name, metadata, Some(Box::new(link_metadata)), sizes)
-}
-
-fn item_from_entry_inner(
-    path: PathBuf,
-    name: String,
-    metadata: fs::Metadata,
-    link_metadata: Option<Box<fs::Metadata>>,
-    sizes: IconSizes,
+    mime_time: Option<&mut std::time::Duration>,
 ) -> Item {
     let mut is_desktop = false;
     let mut is_gvfs = false;
@@ -433,7 +449,7 @@ fn item_from_entry_inner(
                 folder_icon(&path, sizes.list_condensed()),
             )
         } else {
-            let mime = mime_for_path(&path, Some(&metadata), remote);
+            let mime = scan_mime_for_path(&path, Some(&metadata), remote, mime_time);
             //TODO: clean this up, implement for trash
             let icon_name_opt = if mime == "application/x-desktop" {
                 is_desktop = true;
@@ -472,7 +488,7 @@ fn item_from_entry_inner(
         is_mount_point: false,
         metadata: ItemMetadata::Path {
             metadata,
-            link_metadata,
+            link_metadata: link_metadata.map(Box::new),
             children_opt: None,
         },
         hidden,

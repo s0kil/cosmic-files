@@ -22,6 +22,24 @@ const TEXT_PREVIEW_LINES: usize = 128;
 const EXTERNAL_THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum file size (bytes) to attempt text preview; files larger than this are skipped entirely.
 const TEXT_PREVIEW_MAX_FILE_BYTES: u64 = 8 * 1000 * 1000; // 8 MiB
+// Allow headroom for an encoded 1024 × 1024 RGBA thumbnail and its metadata.
+const MAX_CACHED_THUMBNAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+fn cached_thumbnail_handle(path: &Path) -> Option<widget::image::Handle> {
+    let file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size == 0 || size > MAX_CACHED_THUMBNAIL_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_CACHED_THUMBNAIL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    // The cache filename is stable across source versions. A path-backed Iced
+    // handle would reuse an old renderer texture after the file is replaced.
+    (!bytes.is_empty() && bytes.len() as u64 <= MAX_CACHED_THUMBNAIL_BYTES)
+        .then(|| widget::image::Handle::from_bytes(bytes))
+}
 
 fn bounded_preview_text(bytes: &[u8]) -> Option<String> {
     if bytes.contains(&0) {
@@ -118,17 +136,18 @@ impl ItemThumbnail {
         match thumbnail_cacher.as_ref() {
             Ok(cache) => match cache.get_cached_thumbnail() {
                 CachedThumbnail::Valid((thumbnail_path, size)) => {
+                    if let Some(size) = size {
+                        thumbnail_size = size.pixel_size();
+                    }
                     // Check original image dimensions even when loading cached thumbnail
                     // This prevents trying to load huge images in preview mode
-                    let original_dims = match image::image_dimensions(path) {
-                        Ok((width, height)) => Some((width, height)),
-                        Err(_) => size.map(|s| (s.pixel_size(), s.pixel_size())),
-                    };
-
-                    return Self::Image(
-                        widget::image::Handle::from_path(thumbnail_path),
-                        original_dims,
-                    );
+                    if let Some(handle) = cached_thumbnail_handle(&thumbnail_path) {
+                        let original_dims = match image::image_dimensions(path) {
+                            Ok((width, height)) => Some((width, height)),
+                            Err(_) => size.map(|s| (s.pixel_size(), s.pixel_size())),
+                        };
+                        return Self::Image(handle, original_dims);
+                    }
                 }
                 CachedThumbnail::Failed => return Self::NotImage,
                 CachedThumbnail::RequiresUpdate(size) => {
@@ -231,10 +250,9 @@ impl ItemThumbnail {
                 if let Ok(cacher) = thumbnail_cacher.as_ref() {
                     match cacher.update_with_image(dyn_img) {
                         Ok(thumb_path) => {
-                            return Self::Image(
-                                widget::image::Handle::from_path(thumb_path),
-                                Some((img_width, img_height)),
-                            );
+                            if let Some(handle) = cached_thumbnail_handle(thumb_path) {
+                                return Self::Image(handle, Some((img_width, img_height)));
+                            }
                         }
                         Err(err) => {
                             log::warn!("cacher failed to decode {}: {}", path.display(), err);
@@ -438,6 +456,24 @@ impl ItemThumbnail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_a_replaced_cache_file_creates_a_new_content_handle() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("thumbnail.png");
+        std::fs::write(&path, b"first version")?;
+        let first = cached_thumbnail_handle(&path).unwrap();
+        std::fs::write(&path, b"second version")?;
+        let second = cached_thumbnail_handle(&path).unwrap();
+        assert_ne!(first.id(), second.id());
+        assert!(
+            matches!(second, widget::image::Handle::Bytes(_, bytes) if bytes.as_ref() == b"second version")
+        );
+
+        File::create(&path)?.set_len(MAX_CACHED_THUMBNAIL_BYTES + 1)?;
+        assert!(cached_thumbnail_handle(&path).is_none());
+        Ok(())
+    }
 
     #[test]
     fn preview_bounds_long_utf8_lines_and_total_shaping() {

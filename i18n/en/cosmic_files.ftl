@@ -26,6 +26,9 @@ saved-search-folder-unavailable = The folder for “{ $name }” is unavailable.
 search-by-name-in = Filename search in { $location }
 search-folder-and-subfolders = Folder and subfolders
 search-current-folder-only = Current folder only
+search-options = Search options
+file-pane = Files in { $title }
+saved-search-collision-label = { $number }. { $label }
 search-traversal-limit = Search stays on this filesystem and skips folder symlinks.
 search-excluded-mounts =
     { $count ->
@@ -100,6 +103,10 @@ operations-running-finished = {$running} {$running ->
   } running ({$percent}%), {$finished} finished...
 pause = Pause
 resume = Resume
+operation-announcement-cancelled = File operation canceled
+operation-announcement-failed = File operation failed
+operation-announcement-finished = File operation finished
+operation-announcement-batch = File operations finished. { $completed } completed, { $failed } failed, { $cancelled } canceled.
 
 # Dialogs
 

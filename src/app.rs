@@ -481,6 +481,8 @@ pub enum Message {
     ClipboardCached(ClipboardCache),
     PendingCancel(u64),
     PendingCancelAll,
+    #[cfg(feature = "a11y")]
+    AnnounceOperations,
     PendingComplete(u64, OperationSelection),
     PendingDismiss,
     PendingError(u64, OperationError),
@@ -1463,6 +1465,81 @@ mod closed_tab_tests {
     }
 }
 
+#[cfg(feature = "a11y")]
+enum OperationOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[cfg(feature = "a11y")]
+struct OperationAnnouncement {
+    id: widget::Id,
+    visible_text: String,
+    first: String,
+    completed: usize,
+    failed: usize,
+    cancelled: usize,
+}
+
+#[cfg(feature = "a11y")]
+impl OperationAnnouncement {
+    fn new() -> Self {
+        Self {
+            id: widget::Id::unique(),
+            visible_text: String::new(),
+            first: String::new(),
+            completed: 0,
+            failed: 0,
+            cancelled: 0,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.completed + self.failed + self.cancelled
+    }
+
+    fn queue(
+        &mut self,
+        outcome: OperationOutcome,
+        description: impl FnOnce() -> String,
+    ) -> Task<Message> {
+        let start = self.count() == 0;
+        match outcome {
+            OperationOutcome::Completed => self.completed += 1,
+            OperationOutcome::Failed => self.failed += 1,
+            OperationOutcome::Cancelled => self.cancelled += 1,
+        }
+        if !start {
+            return Task::none();
+        }
+        self.first = description();
+        // Clear the previous polite update first so repeating the same operation
+        // can still announce its next result.
+        self.visible_text.clear();
+        Task::perform(
+            async { tokio::time::sleep(Duration::from_millis(200)).await },
+            |_| cosmic::Action::App(Message::AnnounceOperations),
+        )
+    }
+
+    fn publish(&mut self) {
+        self.visible_text = if self.count() == 1 {
+            std::mem::take(&mut self.first)
+        } else {
+            fl!(
+                "operation-announcement-batch",
+                completed = self.completed,
+                failed = self.failed,
+                cancelled = self.cancelled
+            )
+        };
+        self.completed = 0;
+        self.failed = 0;
+        self.cancelled = 0;
+    }
+}
+
 // The [`App`] stores application-specific state.
 pub struct App {
     core: Core,
@@ -1508,6 +1585,8 @@ pub struct App {
     progress_operations: BTreeSet<u64>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, Controller, String)>,
+    #[cfg(feature = "a11y")]
+    operation_announcement: OperationAnnouncement,
     search_id: widget::Id,
     search_focused: bool,
     search_composing: bool,
@@ -2752,6 +2831,21 @@ impl App {
             op_sel.selected.extend(op_sel_pending.selected);
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
                 let cancelled = controller.is_cancelled();
+                #[cfg(feature = "a11y")]
+                commands.push(if cancelled {
+                    self.operation_announcement
+                        .queue(OperationOutcome::Cancelled, || {
+                            fl!("operation-announcement-cancelled")
+                        })
+                } else {
+                    self.operation_announcement
+                        .queue(OperationOutcome::Completed, || match &op {
+                            Operation::Copy { .. } | Operation::Move { .. } => {
+                                fl!("operation-announcement-finished")
+                            }
+                            _ => op.completed_text(),
+                        })
+                });
                 match &op {
                     Operation::Delete { paths } => {
                         updated_paths.extend(paths.iter().cloned());
@@ -2886,6 +2980,13 @@ impl App {
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
                 self.progress_operations.remove(&id);
                 if controller.is_cancelled() {
+                    #[cfg(feature = "a11y")]
+                    tasks.push(
+                        self.operation_announcement
+                            .queue(OperationOutcome::Cancelled, || {
+                                fl!("operation-announcement-cancelled")
+                            }),
+                    );
                     tasks.push(
                         self.toasts
                             .push(widget::toaster::Toast::new(fl!("cancelled")))
@@ -2894,7 +2995,16 @@ impl App {
                     continue;
                 }
                 match err.kind {
-                    OperationErrorType::Generic(_) => failed.push(id),
+                    OperationErrorType::Generic(_) => {
+                        failed.push(id);
+                        #[cfg(feature = "a11y")]
+                        tasks.push(
+                            self.operation_announcement
+                                .queue(OperationOutcome::Failed, || {
+                                    fl!("operation-announcement-failed")
+                                }),
+                        );
+                    }
                     OperationErrorType::PasswordRequired => {
                         tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
                             id,
@@ -4175,6 +4285,8 @@ impl Application for App {
             progress_operations: BTreeSet::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
+            #[cfg(feature = "a11y")]
+            operation_announcement: OperationAnnouncement::new(),
             search_id: widget::Id::new("File Search"),
             search_focused: false,
             search_composing: false,
@@ -6379,6 +6491,10 @@ impl Application for App {
                     controller.cancel();
                     self.progress_operations.remove(id);
                 }
+            }
+            #[cfg(feature = "a11y")]
+            Message::AnnounceOperations => {
+                self.operation_announcement.publish();
             }
             Message::PendingComplete(id, op_sel) => {
                 return self.handle_completed_operations(vec![(id, op_sel)]);
@@ -9177,6 +9293,14 @@ impl Application for App {
             tab_column = tab_column.push(self.pane_contents(active));
         }
 
+        #[cfg(feature = "a11y")]
+        if app_mode {
+            let status = &self.operation_announcement;
+            tab_column = tab_column.push(
+                crate::mouse_area::MouseArea::new(widget::space::horizontal())
+                    .a11y_status(status.id.clone(), status.visible_text.clone()),
+            );
+        }
         // The toaster is added on top of an empty element to ensure that it does not override context menus
         tab_column = tab_column.push(widget::toaster(&self.toasts, widget::space::horizontal()));
 

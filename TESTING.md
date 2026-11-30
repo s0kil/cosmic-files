@@ -194,14 +194,35 @@ tab or the active tab. Adding an action requires a routing test.
 cargo test --locked --all-features app::action_tests
 ```
 
-The menu replay uses Xvfb, Python with Xlib and Pillow, xclip, and Tesseract.
-It opens menus repeatedly, dismisses them with Escape or an outside click,
-checks that the covered list rows repaint, and opens the selected folder in
-a new tab. Use the patched toolkit described in the accessibility branch to
-exercise the press-state reset. Supply Weston with its X11 backend to test
-Files as a native Wayland client inside a private compositor.
+The menu replay opens menus repeatedly, dismisses them with Escape or an
+outside click, checks that the covered list rows repaint, and opens the
+selected folder in a new tab. It also exercises the sidebar, breadcrumbs,
+the File menu, and dismissal from an active search.
+
+Build the binary against the patched toolkit. From a disposable COSMIC Files
+checkout, create a sibling checkout of the pinned libcosmic revision:
 
 ```sh
+git clone https://github.com/pop-os/libcosmic.git ../libcosmic
+git -C ../libcosmic checkout --detach be7937d5c2495d002311709d0e68c3f8f845265a
+git -C ../libcosmic submodule update --init --recursive
+git -C ../libcosmic apply "$PWD/patches/libcosmic-menu-dismissal.patch"
+```
+
+Append the override to the disposable COSMIC Files checkout's `Cargo.toml`:
+
+```toml
+[patch."https://github.com/pop-os/libcosmic.git"]
+libcosmic = { path = "../libcosmic" }
+iced_accessibility = { path = "../libcosmic/iced/accessibility" }
+```
+
+The replay requires Xvfb, Python with Xlib and Pillow, xclip, and Tesseract.
+Supply Weston with its X11 backend to test Files as a native Wayland client
+inside a private compositor.
+
+```sh
+cargo build --release --bin cosmic-files
 python3 scripts/check-context-menus.py --binary target/release/cosmic-files
 python3 scripts/check-context-menus.py --binary target/release/cosmic-files --weston weston
 ```

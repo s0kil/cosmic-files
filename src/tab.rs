@@ -888,6 +888,10 @@ pub struct Tab {
     window_id: Option<window::Id>,
     large_image_manager: LargeImageManager,
     gallery_requests: StorageRequests,
+    gallery_source: Option<(PathBuf, PreviewRevision)>,
+    gallery_close_id: widget::Id,
+    #[cfg(feature = "a11y")]
+    gallery_status_id: widget::Id,
 }
 
 fn count_directory_children(path: &Path, limit: usize) -> std::io::Result<Option<usize>> {
@@ -1061,6 +1065,10 @@ impl Tab {
             window_id,
             large_image_manager: LargeImageManager::new(),
             gallery_requests: StorageRequests::default(),
+            gallery_source: None,
+            gallery_close_id: widget::Id::unique(),
+            #[cfg(feature = "a11y")]
+            gallery_status_id: widget::Id::unique(),
         }
     }
 
@@ -1656,34 +1664,50 @@ impl Tab {
 
     pub(crate) fn close_gallery(&mut self) {
         self.gallery = false;
+        self.clear_gallery_decode();
+    }
+
+    fn clear_gallery_decode(&mut self) {
+        self.gallery_source = None;
         self.gallery_requests.cancel();
         self.large_image_manager.cancel_decoding_except(None);
         self.large_image_manager.clear_cache();
+    }
+
+    fn gallery_item(&self) -> Option<&Item> {
+        self.items_opt.as_ref()?.get(self.select_focus?)
+    }
+
+    fn gallery_revision(item: &Item) -> Option<PreviewRevision> {
+        match &item.metadata {
+            ItemMetadata::Path { metadata, .. } => Some(PreviewRevision::from_metadata(metadata)),
+            _ => None,
+        }
     }
 
     fn trigger_async_decode(&mut self) -> Vec<Command> {
         if !self.gallery {
             return Vec::new();
         }
-        let target = self
-            .select_focus
-            .and_then(|index| self.items_opt.as_ref()?.get(index))
-            .and_then(|item| {
-                let ItemThumbnail::Image(_, Some(dimensions)) = item.thumbnail_opt.as_ref()? else {
-                    return None;
-                };
-                should_use_tiling(dimensions.0, dimensions.1)
-                    .then_some((item.path_opt()?.clone(), *dimensions))
-            });
-        if self
-            .large_image_manager
-            .cancel_decoding_except(target.as_ref().map(|(path, _)| path.as_path()))
-        {
-            self.gallery_requests.cancel();
+        let target = self.gallery_item().and_then(|item| {
+            let ItemThumbnail::Image(_, Some(dimensions)) = item.thumbnail_opt.as_ref()? else {
+                return None;
+            };
+            if item.mime.type_() != mime::IMAGE || item.mime.subtype() == mime::SVG {
+                return None;
+            }
+            Some((
+                (item.path_opt()?.clone(), Self::gallery_revision(item)?),
+                *dimensions,
+            ))
+        });
+        if self.gallery_source.as_ref() != target.as_ref().map(|(source, _)| source) {
+            self.clear_gallery_decode();
         }
-        let Some((path, dimensions)) = target else {
+        let Some(((path, revision), dimensions)) = target else {
             return Vec::new();
         };
+        self.gallery_source = Some((path.clone(), revision));
 
         let display_dimensions = self
             .size_opt
@@ -1699,7 +1723,12 @@ impl Tab {
         let request = self.gallery_requests.start();
         vec![Command::Iced(
             cosmic::Task::future(async move {
-                let decode = decode_large_image(path.clone(), target_dimensions);
+                let decode = decode_large_image(
+                    path.clone(),
+                    target_dimensions,
+                    revision,
+                    should_use_tiling(dimensions.0, dimensions.1),
+                );
                 tokio::select! {
                     biased;
                     _ = request.canceled() => Message::ImageDecodeFailed(path, generation),
@@ -2848,10 +2877,17 @@ impl Tab {
                 }
             }
             Message::Gallery(gallery) => {
-                self.gallery = gallery;
-
                 if gallery {
+                    self.gallery = true;
+                    commands.push(Command::Iced(
+                        widget::button::focus(self.gallery_close_id.clone()).into(),
+                    ));
                     commands.extend(self.trigger_async_decode());
+                } else {
+                    self.close_gallery();
+                    if let Some(id) = self.select_focus_id() {
+                        commands.push(Command::Iced(widget::button::focus(id).into()));
+                    }
                 }
             }
             Message::GalleryPrevious | Message::GalleryNext => {
@@ -2895,23 +2931,22 @@ impl Tab {
                         .into(),
                     ));
                 }
-                if let Some(id) = self.select_focus_id() {
-                    commands.push(Command::Iced(widget::button::focus(id).into()));
-                }
             }
             Message::GalleryToggle => {
-                if let Some(indices) = self.column_sort() {
-                    for (_, item) in &indices {
-                        if item.state.selected && item.can_gallery() {
-                            if self.gallery {
-                                self.close_gallery();
-                            } else {
-                                self.gallery = true;
-                                commands.extend(self.trigger_async_decode());
-                            }
-                            break;
-                        }
+                if self.gallery {
+                    commands.extend(self.update(Message::Gallery(false), modifiers));
+                } else if let Some(index) = self.column_sort().and_then(|indices| {
+                    indices.into_iter().find_map(|(index, item)| {
+                        (item.state.selected && item.can_gallery()).then_some(index)
+                    })
+                }) {
+                    if !self
+                        .gallery_item()
+                        .is_some_and(|item| item.state.selected && item.can_gallery())
+                    {
+                        self.select_focus = Some(index);
                     }
+                    commands.extend(self.update(Message::Gallery(true), modifiers));
                 }
             }
             Message::GoNext => {
@@ -3237,6 +3272,7 @@ impl Tab {
                             }
                         }
                     }
+                    commands.extend(self.trigger_async_decode());
                     commands.push(Command::Iced(self.refresh_metadata(Vec::new()).into()));
                 }
             }
@@ -3745,23 +3781,42 @@ impl Tab {
                         }
                     }
                 }
+                if self
+                    .gallery_item()
+                    .is_some_and(|item| item.state.button_id == id)
+                {
+                    commands.extend(self.trigger_async_decode());
+                }
             }
             Message::ImageDecodeFailed(path, generation) => {
-                if self.gallery {
+                if self.gallery
+                    && self
+                        .gallery_source
+                        .as_ref()
+                        .is_some_and(|(current, _)| *current == path)
+                {
                     self.large_image_manager.fail_if_current(path, generation);
                 }
             }
             Message::ImageDecoded(path, width, height, pixels, display_size, generation) => {
-                // Create handle from pre-decoded RGBA data (fast!)
-                let handle = widget::image::Handle::from_rgba(width, height, pixels);
-
-                // Store decoded image handle if generation still matches (not superseded)
-                self.large_image_manager.store_decoded_with_generation(
-                    path,
-                    handle,
-                    display_size,
-                    generation,
-                );
+                if self.gallery
+                    && self
+                        .gallery_source
+                        .as_ref()
+                        .is_some_and(|(current, revision)| {
+                            *current == path
+                                && self.gallery_item().and_then(Self::gallery_revision)
+                                    == Some(*revision)
+                        })
+                {
+                    let handle = widget::image::Handle::from_rgba(width, height, pixels);
+                    self.large_image_manager.store_decoded_with_generation(
+                        path,
+                        handle,
+                        display_size,
+                        generation,
+                    );
+                }
             }
             Message::ToggleSort(heading_option) => {
                 if !matches!(self.location, Location::Search(..)) {
@@ -4359,170 +4414,146 @@ impl Tab {
 
     pub fn gallery_view(&self) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
-            space_xxs,
-            space_xs,
-            space_m,
-            ..
+            space_xs, space_s, ..
         } = theme::spacing();
+        let item = self.gallery_item();
+        let name = item.map(|item| item.display_name.as_str());
+        let mut status = None;
+        let mut preview: Option<Element<'_, Message>> = None;
 
-        //TODO: display error messages when image not found?
-        let mut name_opt = None;
-        let mut element_opt: Option<Element<Message>> = None;
-        if let Some(index) = self.select_focus
-            && let Some(items) = &self.items_opt
-            && let Some(item) = items.get(index)
-        {
-            name_opt = Some(widget::text::heading(&item.display_name));
-            match item
-                .thumbnail_opt
-                .as_ref()
-                .unwrap_or(&ItemThumbnail::NotImage)
-            {
-                ItemThumbnail::NotImage => {}
-                ItemThumbnail::Image(handle, original_dims) => {
-                    // Determine which image to show based on async decode state
-                    let mut is_loading = false;
-                    let mut error_msg_opt = None;
-                    let image_handle = if let Some(path) = item.path_opt() {
-                        if let Some(error_msg) = self.large_image_manager.get_error(path) {
-                            error_msg_opt = Some(error_msg.clone());
-                            handle.clone()
-                        } else if self.large_image_manager.is_decoding(path) {
-                            // Currently decoding (initial or re-decode) --> show cached/thumbnail with loading indicator
-                            is_loading = true;
-                            // Use decoded handle if available (re-decode), otherwise thumbnail (initial decode)
-                            self.large_image_manager
-                                .get_decoded(path)
-                                .cloned()
-                                .unwrap_or_else(|| handle.clone())
-                        } else if let Some(decoded_handle) =
-                            self.large_image_manager.get_decoded(path)
-                        {
-                            // Decoded and not currently decoding --> use it
-                            decoded_handle.clone()
-                        } else if let Some((w, h)) = original_dims {
-                            // Check if image needs tiling
-                            if should_use_tiling(*w, *h) {
-                                // Large image --> show thumbnail only
-                                handle.clone()
-                            } else {
-                                // Normal-sized image --> load full resolution directly
-                                widget::image::Handle::from_path(path)
-                            }
-                        } else {
-                            // No dimensions available --> show thumbnail
-                            handle.clone()
+        if let Some(item) = item {
+            match item.thumbnail_opt.as_ref() {
+                Some(ItemThumbnail::Image(thumbnail, _)) => {
+                    let mut handle = thumbnail;
+                    if let Some((path, revision)) = &self.gallery_source
+                        && item.path_opt() == Some(path)
+                        && Self::gallery_revision(item) == Some(*revision)
+                    {
+                        if let Some(decoded) = self.large_image_manager.get_decoded(path) {
+                            handle = decoded;
                         }
-                    } else {
-                        handle.clone()
-                    };
-
-                    let content: cosmic::Element<'_, Message> =
-                        if let Some(error_msg) = error_msg_opt {
-                            widget::column::with_capacity(2)
-                                .push(widget::image(image_handle))
-                                .push(widget::text(format!("⚠ {}", error_msg)).size(13))
-                                .padding(space_xs)
-                                .align_x(cosmic::iced::Alignment::Center)
-                                .into()
-                        } else if is_loading {
-                            widget::column::with_capacity(2)
-                                .push(widget::image(image_handle))
-                                .push(widget::text("Loading higher resolution...").size(14))
-                                .padding(space_xs)
-                                .align_x(cosmic::iced::Alignment::Center)
-                                .into()
-                        } else {
-                            //TODO: use widget::image::viewer, when its zoom can be reset
-                            crate::load_image::loaded_image(image_handle).into()
-                        };
-
-                    element_opt = Some(widget::container(content).center(Length::Fill).into());
+                        if self.large_image_manager.get_error(path).is_some() {
+                            status = Some(fl!("gallery-preview-thumbnail-only"));
+                        } else if self.large_image_manager.is_decoding(path) {
+                            status = Some(fl!("gallery-preview-loading-detail"));
+                        }
+                    }
+                    preview = Some(crate::load_image::loaded_image(handle.clone()).into());
                 }
-                ItemThumbnail::Svg(handle) => {
-                    element_opt = Some(
+                Some(ItemThumbnail::Svg(handle)) => {
+                    preview = Some(
                         widget::svg(handle.clone())
                             .width(Length::Fill)
                             .height(Length::Fill)
                             .into(),
                     );
                 }
-                ItemThumbnail::Text(text) => {
-                    element_opt = Some(
-                        widget::container(
-                            widget::text_editor::text_editor(text)
-                                .padding(space_xxs)
-                                .style(text_editor_class),
-                        )
-                        .center(Length::Fill)
-                        .into(),
+                Some(ItemThumbnail::Text(text)) => {
+                    preview = Some(
+                        widget::text_editor::text_editor(text)
+                            .padding(space_xs)
+                            .style(text_editor_class)
+                            .into(),
                     );
                 }
-            }
-        }
-
-        let mut column = widget::column::with_capacity(2);
-        column = column.push(widget::space::vertical().height(Length::Fixed(space_m.into())));
-        {
-            let mut row = widget::row::with_capacity(5).align_y(Alignment::Center);
-            row = row.push(widget::space::horizontal());
-            if let Some(name) = name_opt {
-                row = row.push(name);
-            }
-            row = row.push(widget::space::horizontal());
-            row = row.push(
-                widget::button::icon(widget::icon::from_name("window-close-symbolic"))
-                    .class(theme::Button::Standard)
-                    .on_press(Message::Gallery(false)),
-            );
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_m.into())));
-            // This mouse area provides window drag while the header bar is hidden
-            let mouse_area = mouse_area::MouseArea::new(row)
-                .on_press(|_| Message::WindowDrag)
-                .on_double_click(|_| Message::WindowToggleMaximize);
-            column = column.push(mouse_area);
-        }
-        {
-            let mut row = widget::row::with_capacity(7).align_y(Alignment::Center);
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_m.into())));
-            row = row.push(
-                widget::button::icon(widget::icon::from_name("go-previous-symbolic"))
-                    .padding(space_xs)
-                    .class(theme::Button::Standard)
-                    .on_press(Message::GalleryPrevious),
-            );
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_xxs.into())));
-            if let Some(element) = element_opt {
-                row = row.push(element);
-            } else {
-                //TODO: what to do when no image?
-                row = row.push(space::horizontal().width(Length::Fill));
-                row = row.push(space::vertical().height(Length::Fill));
-            }
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_xxs.into())));
-            row = row.push(
-                widget::button::icon(widget::icon::from_name("go-next-symbolic"))
-                    .padding(space_xs)
-                    .class(theme::Button::Standard)
-                    .on_press(Message::GalleryNext),
-            );
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_m.into())));
-            column = column.push(row);
-        }
-
-        widget::container(column)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|theme| {
-                let cosmic = theme.cosmic();
-                let mut bg = cosmic.bg_color();
-                bg.alpha = 0.75;
-                widget::container::Style {
-                    background: Some(Color::from(bg).into()),
-                    ..Default::default()
+                Some(ItemThumbnail::NotImage) if item.can_gallery() => {
+                    status = Some(fl!("gallery-preview-unavailable"));
                 }
-            })
-            .into()
+                None if item.can_gallery()
+                    && item.state.allow_automatic_preview
+                    && item.path_opt().is_some() =>
+                {
+                    status = Some(fl!("gallery-preview-loading"));
+                }
+                _ => status = Some(fl!("gallery-preview-unsupported")),
+            }
+        } else {
+            status = Some(fl!("gallery-preview-missing"));
+        }
+
+        let status_label = status.clone();
+        let mut body = widget::column::with_capacity(2)
+            .spacing(space_xs)
+            .align_x(Alignment::Center);
+        if let Some(preview) = preview {
+            body = body.push(widget::container(preview).center(Length::Fill));
+        }
+        if let Some(status) = status {
+            body = body.push(widget::text::body(status));
+        }
+        let body = widget::container(body).center(Length::Fill);
+        #[cfg(feature = "a11y")]
+        let body = mouse_area::MouseArea::new(body).a11y_status(
+            self.gallery_status_id.clone(),
+            fl!(
+                "gallery-preview-announcement",
+                filename = name.unwrap_or_default(),
+                status = status_label.unwrap_or_else(|| fl!("gallery-preview-ready"))
+            ),
+        );
+        #[cfg(not(feature = "a11y"))]
+        let _ = status_label;
+
+        let mut previous = false;
+        let mut next = false;
+        let mut past_focus = false;
+        if let Some(indices) = self.column_sort() {
+            for (index, item) in indices {
+                if self.select_focus == Some(index) {
+                    past_focus = true;
+                } else if item.can_gallery() {
+                    if past_focus {
+                        next = true;
+                        break;
+                    }
+                    previous = true;
+                }
+            }
+        }
+
+        let header = mouse_area::MouseArea::new(
+            widget::row::with_children([
+                widget::text::heading(name.unwrap_or_default())
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::standard(fl!("gallery-close"))
+                    .id(self.gallery_close_id.clone())
+                    .on_press(Message::Gallery(false))
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(space_xs),
+        )
+        .on_press(|_| Message::WindowDrag)
+        .on_double_click(|_| Message::WindowToggleMaximize);
+        let navigation = widget::row::with_children([
+            widget::space::horizontal().into(),
+            widget::button::standard(fl!("gallery-previous"))
+                .on_press_maybe(previous.then_some(Message::GalleryPrevious))
+                .into(),
+            widget::button::standard(fl!("gallery-next"))
+                .on_press_maybe(next.then_some(Message::GalleryNext))
+                .into(),
+            widget::space::horizontal().into(),
+        ])
+        .spacing(space_xs);
+        widget::container(
+            widget::column::with_children([header.into(), body.into(), navigation.into()])
+                .spacing(space_xs),
+        )
+        .padding(space_s)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|theme| {
+            let cosmic = theme.cosmic();
+            let mut bg = cosmic.bg_color();
+            bg.alpha = 0.75;
+            widget::container::Style {
+                background: Some(Color::from(bg).into()),
+                ..Default::default()
+            }
+        })
+        .into()
     }
 
     fn list_heading_sort(&self) -> Option<(HeadingOptions, bool)> {
@@ -6326,26 +6357,28 @@ impl Tab {
                 }
             }
             let mut scheduled = 0;
-            for item in visible_items
-                .into_iter()
-                .filter_map(|index| items.get(index))
+            let gallery_index = self.gallery.then_some(self.select_focus).flatten();
+            let preview_indices = gallery_index.into_iter().chain(
+                visible_items
+                    .into_iter()
+                    .filter(|&index| Some(index) != gallery_index),
+            );
+            for (index, item) in
+                preview_indices.filter_map(|index| items.get(index).map(|item| (index, item)))
             {
                 if !item.state.allow_automatic_preview || item.thumbnail_opt.is_some() {
                     // Skip items that already have a mime type and thumbnail
                     continue;
                 }
 
-                match item.state.rect_opt.get() {
-                    Some(rect) => {
-                        if !rect.intersects(&visible_rect) {
-                            // Skip items that are not visible
-                            continue;
-                        }
-                    }
-                    None => {
-                        // Skip items with no determined rect (this should include hidden items)
-                        continue;
-                    }
+                if Some(index) != gallery_index
+                    && !item
+                        .state
+                        .rect_opt
+                        .get()
+                        .is_some_and(|rect| rect.intersects(&visible_rect))
+                {
+                    continue;
                 }
 
                 let Some(path) = item.path_opt().cloned() else {
@@ -6466,6 +6499,12 @@ impl Tab {
                                         let permit =
                                             THUMB_SEMAPHORE.acquire_many(permits).await.unwrap();
 
+                                        let failed = Message::Thumbnail(
+                                            id.clone(),
+                                            path.clone(),
+                                            source,
+                                            ItemThumbnail::NotImage,
+                                        );
                                         tokio::task::spawn_blocking(move || {
                                             // The subscription can disappear while decoding.
                                             let _permit = permit;
@@ -6501,8 +6540,7 @@ impl Tab {
                                                 ))
                                         })
                                         .await
-                                        .ok()
-                                        .flatten()
+                                        .unwrap_or(Some(failed))
                                     };
 
                                     if let Some(message) = message {

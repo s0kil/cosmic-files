@@ -516,3 +516,14 @@ transfer-cancelled-placed = { $count ->
     [one] One top-level item was placed. A folder may be incomplete.
    *[other] { $count } top-level items were placed. Folders may be incomplete.
     }
+gallery-close = Close preview
+gallery-previous = Previous
+gallery-next = Next
+gallery-preview-loading = Loading preview…
+gallery-preview-loading-detail = Showing a thumbnail while the detailed preview loads…
+gallery-preview-thumbnail-only = Showing a thumbnail. The detailed preview could not load.
+gallery-preview-unavailable = Preview unavailable. The file may be unreadable or exceed the preview limits.
+gallery-preview-unsupported = This item has no supported preview.
+gallery-preview-missing = The preview item is unavailable.
+gallery-preview-ready = Preview ready
+gallery-preview-announcement = { $filename }: { $status }

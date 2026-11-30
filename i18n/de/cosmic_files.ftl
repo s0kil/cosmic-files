@@ -455,3 +455,14 @@ transfer-cancelled-placed = { $count ->
     [one] Ein Element auf oberster Ebene wurde abgelegt. Der Ordner kann unvollständig sein.
    *[other] { $count } Elemente auf oberster Ebene wurden abgelegt. Ordner können unvollständig sein.
     }
+gallery-close = Vorschau schließen
+gallery-previous = Zurück
+gallery-next = Weiter
+gallery-preview-loading = Vorschau wird geladen …
+gallery-preview-loading-detail = Miniaturansicht, während die Detailvorschau geladen wird …
+gallery-preview-thumbnail-only = Miniaturansicht. Die Detailvorschau konnte nicht geladen werden.
+gallery-preview-unavailable = Vorschau nicht verfügbar. Die Datei ist möglicherweise nicht lesbar oder zu groß.
+gallery-preview-unsupported = Für dieses Element gibt es keine unterstützte Vorschau.
+gallery-preview-missing = Das Element für die Vorschau ist nicht verfügbar.
+gallery-preview-ready = Vorschau bereit
+gallery-preview-announcement = { $filename }: { $status }

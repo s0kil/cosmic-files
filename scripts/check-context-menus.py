@@ -4,6 +4,7 @@
 import argparse
 import csv
 import io
+import os
 from pathlib import Path
 import re
 import runpy
@@ -42,7 +43,7 @@ def menu_label(ocr, screenshot, label, region=None):
     result = subprocess.run(
         [ocr, "stdin", "stdout", "--psm", "11", "tsv"],
         input=image.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        check=True, timeout=5,
+        check=True, timeout=15, env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     )
     lines = {}
     for word in csv.DictReader(io.StringIO(result.stdout.decode()), delimiter="\t",
@@ -133,7 +134,7 @@ def verify(args, work):
                 return menu_label(args.tesseract, frame(capture), label, region)
 
             def await_text(label, region=None, capture=None):
-                return HELPER["wait_for"](lambda: text(label, region, capture), label, timeout=7)
+                return HELPER["wait_for"](lambda: text(label, region, capture), label, timeout=12)
 
             def dismiss_and_check(label, dismiss):
                 dismiss()

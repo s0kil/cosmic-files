@@ -652,24 +652,35 @@ impl Item {
     }
 
     pub fn preview_actions(&self) -> Element<'_, Message> {
+        let action = |symbol, label: String, message| {
+            let button = widget::button::icon(widget::icon::from_name(symbol))
+                .tooltip(label.clone())
+                .on_press(message);
+            #[cfg(feature = "a11y")]
+            let button = button.name(label);
+            button
+        };
         let mut row = widget::row::with_capacity(3)
             .align_y(Alignment::Center)
             .spacing(theme::spacing().space_xxs)
-            .push(
-                widget::button::icon(widget::icon::from_name("go-previous-symbolic"))
-                    .on_press(Message::ItemLeft),
-            )
-            .push(
-                widget::button::icon(widget::icon::from_name("go-next-symbolic"))
-                    .on_press(Message::ItemRight),
-            );
+            .push(action(
+                "go-previous-symbolic",
+                fl!("gallery-previous"),
+                Message::ItemLeft,
+            ))
+            .push(action(
+                "go-next-symbolic",
+                fl!("gallery-next"),
+                Message::ItemRight,
+            ));
         if self.can_gallery()
             && let Some(_path) = self.path_opt()
         {
-            row = row.push(
-                widget::button::icon(widget::icon::from_name("view-fullscreen-symbolic"))
-                    .on_press(Message::Gallery(true)),
-            );
+            row = row.push(action(
+                "view-fullscreen-symbolic",
+                fl!("gallery-preview"),
+                Message::Gallery(true),
+            ));
         }
         row.into()
     }

@@ -430,6 +430,7 @@ pub enum Message {
     SearchResults(Arc<SearchUpdate>),
     SearchRow(Arc<SearchRowKey>, SearchRowInteraction),
     SearchSubmit,
+    SearchOptions(bool),
     SearchDirectRetry,
     SearchStop,
     SearchSort(SearchOrder),
@@ -682,6 +683,7 @@ struct SearchState {
     page: usize,
     rows: Vec<RankKey>,
     restore_selection: BTreeSet<PathBuf>,
+    options_open: bool,
 }
 
 struct SearchOrigin {
@@ -740,6 +742,7 @@ impl SearchState {
             page: 1,
             rows: Vec::new(),
             restore_selection: BTreeSet::new(),
+            options_open: false,
         })
     }
 
@@ -874,6 +877,7 @@ pub struct Tab {
     #[cfg(feature = "a11y")]
     search_controls_id: widget::Id,
     search_choice_ids: [widget::Id; 4],
+    search_options_id: widget::Id,
     #[cfg(feature = "a11y")]
     file_pane_id: widget::Id,
     #[cfg(feature = "a11y")]
@@ -1051,6 +1055,7 @@ impl Tab {
             #[cfg(feature = "a11y")]
             search_controls_id: widget::Id::unique(),
             search_choice_ids: std::array::from_fn(|_| widget::Id::unique()),
+            search_options_id: widget::Id::unique(),
             #[cfg(feature = "a11y")]
             file_pane_id: widget::Id::unique(),
             #[cfg(feature = "a11y")]
@@ -1200,11 +1205,7 @@ impl Tab {
     }
 
     pub(crate) fn selected_local_parent(&self) -> Option<&Path> {
-        let mut selected = self
-            .items_opt
-            .as_ref()?
-            .iter()
-            .filter(|item| item.state.selected);
+        let mut selected = self.selected_items();
         let item = selected.next()?;
         if selected.next().is_some() {
             return None;
@@ -1980,7 +1981,12 @@ impl Tab {
         })
     }
 
-    pub(crate) fn search_controls(&self) -> Option<Element<'_, Message>> {
+    pub(crate) fn search_controls<'a, M: Clone + 'a>(
+        &'a self,
+        width: Option<f32>,
+        map: impl Fn(Message) -> M + Copy + 'a,
+        save: Option<Element<'a, M>>,
+    ) -> Option<Element<'a, M>> {
         let status = self.search_status()?;
         let search = self.search.as_ref()?;
         let cosmic_theme::Spacing {
@@ -1988,8 +1994,13 @@ impl Tab {
         } = theme::spacing();
 
         let mut controls = Vec::<Element<'_, Message>>::with_capacity(4);
+        let mut active_options = Vec::with_capacity(4);
         let scope = match &search.run.location {
             SearchLocation::Path(path) => {
+                active_options.push(match status.traversal {
+                    SearchTraversal::Recursive => fl!("search-folder-and-subfolders"),
+                    SearchTraversal::CurrentFolder => fl!("search-current-folder-only"),
+                });
                 let traversals = [SearchTraversal::Recursive, SearchTraversal::CurrentFolder];
                 controls.push(
                     widget::dropdown(
@@ -2010,6 +2021,22 @@ impl Tab {
             SearchLocation::Recents => fl!("search-by-name-in", location = fl!("recents")),
             SearchLocation::Trash => fl!("search-by-name-in", location = fl!("trash")),
         };
+        active_options.push(match status.order {
+            SearchOrder::Relevance => fl!("search-relevance"),
+            SearchOrder::Name => fl!("search-name-order"),
+            SearchOrder::Modified => fl!("search-modified-order"),
+        });
+        match status.filter.kind {
+            SearchKind::Any => {}
+            SearchKind::File => active_options.push(fl!("file")),
+            SearchKind::Folder => active_options.push(fl!("search-folder-kind")),
+        }
+        match status.filter.modified {
+            SearchModified::Any => {}
+            SearchModified::Last24Hours => active_options.push(fl!("search-last-24-hours")),
+            SearchModified::Last7Days => active_options.push(fl!("search-last-7-days")),
+            SearchModified::Last30Days => active_options.push(fl!("search-last-30-days")),
+        }
 
         let orders = [
             SearchOrder::Relevance,
@@ -2075,8 +2102,11 @@ impl Tab {
         ]);
 
         // Use ordinary rows and columns so the layout keeps child accessibility nodes.
-        let width = self.size_opt.get().map_or(0.0, |size| size.width);
-        let controls: Element<'_, Message> = if width >= 630.0 {
+        let width = width
+            .or_else(|| self.size_opt.get().map(|size| size.width))
+            .unwrap_or_default();
+        let compact = width < 630.0;
+        let controls: Element<'_, Message> = if !compact {
             widget::row::with_children(controls)
                 .spacing(space_xxs)
                 .into()
@@ -2197,14 +2227,64 @@ impl Tab {
             )),
             SearchSource::IndexDegraded => Some(fl!("search-index-degraded")),
         };
-        let scope_text = widget::text::caption(scope).ellipsize(text::Ellipsize::Middle(
-            text::EllipsizeHeightLimit::Lines(1),
-        ));
+        let scope_text = widget::text::caption(scope.clone())
+            .width(Length::Fill)
+            .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(
+                1,
+            )));
+        let mut scope_row = widget::row::with_capacity(3)
+            .spacing(space_xxs)
+            .align_y(Alignment::Center)
+            .push(widget::tooltip(
+                scope_text,
+                widget::text::body(scope),
+                widget::tooltip::Position::Bottom,
+            ));
+        if compact {
+            let disclosure = widget::button::text(fl!("search-options"))
+                .trailing_icon(widget::icon::from_name(if search.options_open {
+                    "pan-up-symbolic"
+                } else {
+                    "pan-down-symbolic"
+                }))
+                .id(self.search_options_id.clone())
+                .padding([space_xxs, space_xxs])
+                .on_press(Message::SearchOptions(!search.options_open));
+            #[cfg(feature = "a11y")]
+            let disclosure = mouse_area::MouseArea::new(disclosure)
+                .a11y_disclosure(self.search_options_id.clone(), search.options_open);
+            scope_row = scope_row.push(Element::from(disclosure).map(map));
+        }
+        if let Some(save) = save {
+            scope_row = scope_row.push(save);
+        }
         let mut column = widget::column::with_capacity(4)
             .spacing(space_xxs)
-            .push(scope_text);
+            .push(scope_row);
+        let inline_phase = (490.0..630.0).contains(&width)
+            && !search.options_open
+            && status.phase == SearchPhase::Complete
+            && status.source == SearchSource::Direct
+            && !status.has_more
+            && status.page == 1;
+        let mut phase = Some(Element::from(status_row.width(Length::Fill)).map(map));
+        if compact {
+            let active = widget::text::caption(active_options.join(" · "));
+            if inline_phase && let Some(phase) = phase.take() {
+                column = column.push(
+                    widget::row::with_capacity(2)
+                        .push(active.width(Length::FillPortion(5)))
+                        .push(widget::container(phase).width(Length::FillPortion(4)))
+                        .spacing(space_xxs)
+                        .align_y(Alignment::Center),
+                );
+            } else {
+                column = column.push(active);
+            }
+        }
         if matches!(search.run.location, SearchLocation::Path(_))
             && status.traversal == SearchTraversal::Recursive
+            && (!compact || search.options_open)
         {
             column = column.push(widget::text::caption(fl!("search-traversal-limit")));
         }
@@ -2214,9 +2294,15 @@ impl Tab {
         if let Some(exclusions) = mount_exclusions {
             column = column.push(widget::text::caption(exclusions));
         }
+        if !compact || search.options_open {
+            column = column.push(Element::from(controls).map(map));
+        }
+        if let Some(phase) = phase {
+            column = column.push(phase);
+        }
         Some(
-            widget::container(column.push(controls).push(status_row))
-                .padding([space_xxs, space_s])
+            widget::container(column)
+                .padding([if compact { 0 } else { space_xxs }, space_s])
                 .width(Length::Fill)
                 .into(),
         )
@@ -2260,6 +2346,7 @@ impl Tab {
                 && previous.run.location == search.run.location
             {
                 search.root_unavailable = previous.root_unavailable;
+                search.options_open = previous.options_open;
                 if search.phase != SearchPhase::Idle {
                     search.run.filter = previous.run.filter;
                 }
@@ -2950,18 +3037,31 @@ impl Tab {
             Message::GalleryToggle => {
                 if self.gallery {
                     commands.extend(self.update(Message::Gallery(false), modifiers));
-                } else if let Some(index) = self.column_sort().and_then(|indices| {
-                    indices.into_iter().find_map(|(index, item)| {
-                        (item.state.selected && item.can_gallery()).then_some(index)
-                    })
-                }) {
-                    if !self
-                        .gallery_item()
-                        .is_some_and(|item| item.state.selected && item.can_gallery())
-                    {
-                        self.select_focus = Some(index);
+                } else if let Some(indices) = self.column_sort() {
+                    let mut selected = indices
+                        .into_iter()
+                        .filter(|(_, item)| item.state.selected && !item.metadata.is_dir());
+                    if let Some((first, item)) = selected.next() {
+                        let index = if item.can_gallery() {
+                            Some(first)
+                        } else if let Some((next, item)) = selected.next() {
+                            item.can_gallery().then_some(next).or_else(|| {
+                                selected
+                                    .find_map(|(index, item)| item.can_gallery().then_some(index))
+                            })
+                        } else {
+                            Some(first)
+                        };
+                        if let Some(index) = index {
+                            if !self
+                                .gallery_item()
+                                .is_some_and(|item| item.state.selected && item.can_gallery())
+                            {
+                                self.select_focus = Some(index);
+                            }
+                            commands.extend(self.update(Message::Gallery(true), modifiers));
+                        }
                     }
-                    commands.extend(self.update(Message::Gallery(true), modifiers));
                 }
             }
             Message::GoNext => {
@@ -3606,6 +3706,11 @@ impl Tab {
                     && (search.phase != SearchPhase::Scanning || !search.run.immediate)
                 {
                     self.restart_search(search.run.order, None, 1, true);
+                }
+            }
+            Message::SearchOptions(expanded) => {
+                if let Some(search) = &mut self.search {
+                    search.options_open = expanded;
                 }
             }
             Message::SearchDirectRetry => {
@@ -4469,6 +4574,8 @@ impl Tab {
                         } else if self.large_image_manager.is_decoding(path) {
                             status = Some(fl!("gallery-preview-loading-detail"));
                         }
+                    } else {
+                        status = Some(fl!("gallery-preview-thumbnail"));
                     }
                     preview = Some(crate::load_image::loaded_image(handle.clone()).into());
                 }
@@ -4576,14 +4683,9 @@ impl Tab {
         .padding(space_s)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(|theme| {
-            let cosmic = theme.cosmic();
-            let mut bg = cosmic.bg_color();
-            bg.alpha = 0.75;
-            widget::container::Style {
-                background: Some(Color::from(bg).into()),
-                ..Default::default()
-            }
+        .style(|theme| widget::container::Style {
+            background: Some(Color::from(theme.cosmic().bg_color()).into()),
+            ..Default::default()
         })
         .into()
     }

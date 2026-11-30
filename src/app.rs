@@ -456,6 +456,8 @@ pub enum Message {
     OpenInNewWindow(Option<Entity>),
     OpenSelectedDirectories(Entity, Location, Vec<PathBuf>, bool),
     OpenItemLocation(Option<Entity>),
+    OpenContainingFolder(Entity),
+    CloseCompactDetails,
     OpenWithBrowse,
     OpenWithDialog(Option<Entity>),
     OpenWithSelection(usize),
@@ -1687,6 +1689,7 @@ pub struct App {
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
     overlap: FxHashMap<String, (window::Id, Rectangle)>,
     pending_operation_id: u64,
+    compact_details_close_id: widget::Id,
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
     progress_operations: BTreeSet<u64>,
     complete_operations: BTreeMap<u64, Operation>,
@@ -1725,6 +1728,44 @@ pub struct App {
 }
 
 impl App {
+    fn uses_compact_details(&self) -> bool {
+        matches!(self.mode, Mode::App)
+            && self.core.window.show_context
+            && matches!(self.context_page, ContextPage::Preview(..))
+            && self.size.map_or_else(
+                || self.core.is_condensed(),
+                |size| {
+                    size.width
+                        < if self.split_panes.is_some() {
+                            1160.0
+                        } else {
+                            920.0
+                        }
+                },
+            )
+    }
+
+    fn focus_compact_details(&self) -> Task<Message> {
+        if self.uses_compact_details()
+            && self.dialog_pages.front().is_none()
+            && !self
+                .tab_model
+                .active_data::<Tab>()
+                .is_some_and(|tab| tab.gallery)
+        {
+            focus(self.compact_details_close_id.clone())
+        } else {
+            Task::none()
+        }
+    }
+
+    fn focus_active_file(&self) -> Task<Message> {
+        self.tab_model
+            .active_data::<Tab>()
+            .and_then(Tab::select_focus_id)
+            .map_or_else(Task::none, focus)
+    }
+
     /// Returns true if the clipboard cache contains pasteable content
     fn clipboard_has_content(&self) -> bool {
         !matches!(self.clipboard_cache, ClipboardCache::Empty)
@@ -2444,7 +2485,7 @@ impl App {
         Some(snapshot)
     }
 
-    fn pane_contents(&self, entity: Entity) -> Element<'_, Message> {
+    fn pane_contents(&self, entity: Entity, width: Option<f32>) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
             space_xxs, space_s, ..
         } = theme::spacing();
@@ -2455,20 +2496,21 @@ impl App {
                 tab_column = tab_column
                     .push(filter.map(move |message| Message::TabMessage(Some(entity), message)));
             }
-            if let Some(search) = tab.search_controls() {
-                tab_column = tab_column
-                    .push(search.map(move |message| Message::TabMessage(Some(entity), message)));
-                if app_mode
-                    && matches!(&tab.location,
-                        Location::Search(SearchLocation::Path(_), query, ..)
-                            if !query.trim().is_empty())
-                {
-                    tab_column = tab_column.push(
-                        widget::button::text(fl!("save-search"))
-                            .leading_icon(icon::from_name("bookmark-new-symbolic"))
-                            .on_press(Message::SaveSearch(entity)),
-                    );
-                }
+            let save = (app_mode
+                && matches!(&tab.location, Location::Search(SearchLocation::Path(_), query, ..)
+                    if !query.trim().is_empty()))
+            .then(|| {
+                widget::button::text(fl!("save-search"))
+                    .padding([space_xxs, space_xxs])
+                    .on_press(Message::SaveSearch(entity))
+                    .into()
+            });
+            if let Some(search) = tab.search_controls(
+                width,
+                move |message| Message::TabMessage(Some(entity), message),
+                save,
+            ) {
+                tab_column = tab_column.push(search);
             }
             if app_mode && tab.storage_error.is_some() {
                 let location = match &tab.location {
@@ -2516,6 +2558,19 @@ impl App {
                     )
                     .map(move |message| Message::TabMessage(Some(entity), message));
                 tab_column = tab_column.push(tab_view);
+                if app_mode
+                    && tab.search_status().is_some()
+                    && tab.selected_local_parent().is_some()
+                {
+                    tab_column = tab_column.push(
+                        widget::container(
+                            widget::button::text(fl!("open-containing-folder"))
+                                .padding([space_xxs, space_xxs])
+                                .on_press(Message::OpenContainingFolder(entity)),
+                        )
+                        .padding([0, space_s]),
+                    );
+                }
             }
         }
 
@@ -2528,11 +2583,12 @@ impl App {
             let wide = size.width >= MIN_SPLIT_CONTENT_WIDTH;
             self.split_views_visible.set(wide);
             if !wide {
-                return self.pane_contents(active);
+                return self.pane_contents(active, Some(size.width));
             }
 
             let pane = |entity| -> Element<'_, Message> {
-                let contents = self.pane_contents(entity);
+                let width = (size.width - 1.0 - 2.0 * f32::from(theme::spacing().space_xxs)) / 2.0;
+                let contents = self.pane_contents(entity, Some(width));
                 let selectable = if active == entity {
                     contents
                 } else {
@@ -4447,6 +4503,7 @@ impl Application for App {
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             overlap: FxHashMap::default(),
             pending_operation_id: 0,
+            compact_details_close_id: widget::Id::unique(),
             pending_operations: BTreeMap::new(),
             progress_operations: BTreeSet::new(),
             complete_operations: BTreeMap::new(),
@@ -4873,11 +4930,19 @@ impl Application for App {
         }
 
         // Close gallery mode if open
-        if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
-            && tab.gallery
+        if self
+            .tab_model
+            .data::<Tab>(entity)
+            .is_some_and(|tab| tab.gallery)
         {
-            tab.close_gallery();
-            return Task::none();
+            return self.update(Message::TabMessage(
+                Some(entity),
+                tab::Message::Gallery(false),
+            ));
+        }
+
+        if self.uses_compact_details() {
+            return self.update(Message::CloseCompactDetails);
         }
 
         if self.search_get().is_some() {
@@ -5884,14 +5949,36 @@ impl Application for App {
                 let in_surface_ids = false;
                 if self.core.main_window_id() == Some(window_id) || in_surface_ids {
                     let entity = self.tab_model.active();
+                    if self.dialog_pages.front().is_some() {
+                        return Task::none();
+                    }
+                    let inspection_open = self.uses_compact_details()
+                        || self
+                            .tab_model
+                            .active_data::<Tab>()
+                            .is_some_and(|tab| tab.gallery);
                     for (key_bind, action) in &self.key_binds {
                         if key_bind.matches(modifiers, &key, Some(&physical_key)) {
+                            if inspection_open
+                                && !matches!(
+                                    action,
+                                    Action::Preview
+                                        | Action::Gallery
+                                        | Action::ItemUp
+                                        | Action::ItemDown
+                                        | Action::ItemLeft
+                                        | Action::ItemRight
+                                )
+                            {
+                                return Task::none();
+                            }
                             return self.update(action.message(Some(entity)));
                         }
                     }
 
                     // Uncaptured keys with only shift modifiers go to the search or location box
-                    if matches!(self.mode, Mode::App)
+                    if !inspection_open
+                        && matches!(self.mode, Mode::App)
                         && !modifiers.logo()
                         && !modifiers.control()
                         && !modifiers.alt()
@@ -6317,6 +6404,26 @@ impl Application for App {
                         .map(|parent| self.open_tab(Location::Path(parent), true, Some(vec![path])))
                 }));
             }
+            Message::OpenContainingFolder(entity) => {
+                if self.dialog_pages.front().is_none()
+                    && !self.uses_compact_details()
+                    && let Some(tab) = self.resolved_tab(entity)
+                    && !tab.gallery
+                    && tab.search_status().is_some()
+                    && tab.selected_local_parent().is_some()
+                {
+                    return self.update(Message::OpenItemLocation(Some(entity)));
+                }
+            }
+            Message::CloseCompactDetails => {
+                if self.uses_compact_details() && self.dialog_pages.front().is_none() {
+                    self.set_show_context(false);
+                    return Task::batch([
+                        self.focus_active_file(),
+                        cosmic::task::message(Message::SetShowDetails(false)),
+                    ]);
+                }
+            }
             Message::OpenWithBrowse => match self.dialog_pages.pop_front() {
                 Some((
                     DialogPage::OpenWith {
@@ -6712,10 +6819,20 @@ impl Application for App {
             Message::Preview(entity_opt) => {
                 match self.mode {
                     Mode::App => {
-                        let show_details = !self.config.show_details;
+                        let was_compact = self.uses_compact_details();
+                        let show_details = !self.core.window.show_context
+                            || !matches!(self.context_page, ContextPage::Preview(..));
                         self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
-                        self.core.window.show_context = show_details;
-                        return cosmic::task::message(Message::SetShowDetails(show_details));
+                        self.set_show_context(show_details);
+                        let focus = if was_compact && !show_details {
+                            self.focus_active_file()
+                        } else {
+                            self.focus_compact_details()
+                        };
+                        return Task::batch([
+                            focus,
+                            cosmic::task::message(Message::SetShowDetails(show_details)),
+                        ]);
                     }
                     Mode::Desktop => {
                         let preview_kind = {
@@ -7199,6 +7316,7 @@ impl Application for App {
                         tab::Command::Preview(kind) => {
                             self.context_page = ContextPage::Preview(Some(entity), kind);
                             self.set_show_context(true);
+                            commands.push(self.focus_compact_details());
                         }
                         tab::Command::SetOpenWith(mime, id) => {
                             //TODO: this will block for a few ms, run in background?
@@ -8060,7 +8178,15 @@ impl Application for App {
             },
             Message::Size(window_id, size) => {
                 if self.core.main_window_id() == Some(window_id) {
+                    let was_compact = self.uses_compact_details();
                     self.size = Some(size);
+                    if was_compact != self.uses_compact_details() {
+                        return if was_compact && self.dialog_pages.front().is_none() {
+                            self.focus_active_file()
+                        } else {
+                            self.focus_compact_details()
+                        };
+                    }
                 } else {
                     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
                     self.layer_sizes.insert(window_id, size);
@@ -8136,7 +8262,7 @@ impl Application for App {
     }
 
     fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
-        if !self.core.window.show_context {
+        if !self.core.window.show_context || self.uses_compact_details() {
             return None;
         }
 
@@ -8209,17 +8335,52 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        //TODO: should gallery view just be a dialog?
-        let entity = self.tab_model.active();
-        if let Some(tab) = self.tab_model.data::<Tab>(entity)
-            && tab.gallery
-        {
-            return Some(
-                tab.gallery_view()
-                    .map(move |x| Message::TabMessage(Some(entity), x)),
-            );
-        }
-        let dialog_page = self.dialog_pages.front()?;
+        let Some(dialog_page) = self.dialog_pages.front() else {
+            let entity = self.tab_model.active();
+            if let Some(tab) = self.tab_model.data::<Tab>(entity)
+                && tab.gallery
+            {
+                return Some(
+                    tab.gallery_view()
+                        .map(move |message| Message::TabMessage(Some(entity), message)),
+                );
+            }
+            if self.uses_compact_details()
+                && let ContextPage::Preview(entity_opt, kind) = &self.context_page
+            {
+                let entity = entity_opt.unwrap_or(entity);
+                let content = self
+                    .preview(entity_opt, kind, true)
+                    .map(move |message| Message::TabMessage(Some(entity), message));
+                let mut details = widget::dialog()
+                    .title(fl!("details"))
+                    .width(Length::Fill)
+                    .max_width(680.0);
+                if matches!(kind, PreviewKind::Selected)
+                    && let Some(tab) = self.resolved_tab(entity)
+                {
+                    let mut selected = tab.selected_items();
+                    if let (Some(item), None) = (selected.next(), selected.next()) {
+                        details =
+                            details
+                                .control(item.preview_actions().map(move |message| {
+                                    Message::TabMessage(Some(entity), message)
+                                }));
+                    }
+                }
+                return Some(
+                    details
+                        .control(widget::scrollable(content).height(Length::Fill))
+                        .primary_action(
+                            widget::button::standard(fl!("close-details"))
+                                .id(self.compact_details_close_id.clone())
+                                .on_press(Message::CloseCompactDetails),
+                        )
+                        .into(),
+                );
+            }
+            return None;
+        };
 
         let cosmic_theme::Spacing {
             space_xxs, space_s, ..
@@ -9417,7 +9578,12 @@ impl Application for App {
 
         let active = self.tab_model.active();
         if let Some(panes) = self.split_panes {
-            let pane_button = |label, entity| {
+            let pane_button = |label: String, entity| {
+                let label = if entity == active {
+                    fl!("active-pane", pane = label)
+                } else {
+                    label
+                };
                 widget::button::text(label)
                     .class(if entity == active {
                         theme::Button::Suggested
@@ -9439,7 +9605,12 @@ impl Application for App {
                 .spacing(space_xxs),
             );
             if let Some(destination) = panes.other(active) {
-                let can_transfer = self.selected_paths(Some(active)).next().is_some()
+                let selected = self.tab_model.active_data::<Tab>().map_or(0, |tab| {
+                    tab.selected_items()
+                        .filter(|item| item.path_opt().is_some())
+                        .count()
+                });
+                let can_transfer = selected > 0
                     && self.resolved_tab(destination).is_some_and(|tab| {
                         tab.items_opt().is_some() && matches!(tab.location, Location::Path(_))
                     });
@@ -9458,14 +9629,29 @@ impl Application for App {
                         widget::button::text(fl!("move-to-other-pane"))
                             .on_press_maybe(transfer(true))
                             .into(),
+                        widget::text::caption(fl!("pane-items-selected", count = selected))
+                            .width(Length::Fill)
+                            .into(),
                     ])
+                    .align_y(Alignment::Center)
                     .padding([0, space_s])
                     .spacing(space_xxs),
                 );
             }
             tab_column = tab_column.push(self.split_content(panes));
+        } else if self
+            .tab_model
+            .data::<Tab>(active)
+            .is_some_and(|tab| tab.search_status().is_some())
+        {
+            let pane = move |size: Size| self.pane_contents(active, Some(size.width));
+            #[cfg(feature = "a11y")]
+            let contents = crate::accessible_responsive::responsive(pane);
+            #[cfg(not(feature = "a11y"))]
+            let contents: Element<'_, Message> = widget::responsive(pane).into();
+            tab_column = tab_column.push(contents);
         } else {
-            tab_column = tab_column.push(self.pane_contents(active));
+            tab_column = tab_column.push(self.pane_contents(active, None));
         }
 
         #[cfg(feature = "a11y")]

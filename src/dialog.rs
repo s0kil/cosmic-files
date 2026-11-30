@@ -2295,8 +2295,8 @@ impl Application for App {
         if let Some(filter) = self.tab.folder_filter_view() {
             col = col.push(filter.map(Message::TabMessage));
         }
-        if let Some(search) = self.tab.search_controls() {
-            col = col.push(search.map(Message::TabMessage));
+        if let Some(search) = self.tab.search_controls(None, Message::TabMessage, None) {
+            col = col.push(search);
         }
 
         col = col.push(

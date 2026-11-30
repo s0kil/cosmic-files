@@ -4709,6 +4709,20 @@ impl Tab {
         }
     }
 
+    fn place_context_menu<'a>(
+        &self,
+        menu: widget::ContextMenu<'a, Message>,
+    ) -> widget::ContextMenu<'a, Message> {
+        // A regular window can host its own menu overlay. Opening a native
+        // popup on right-button release can lose the Wayland input grab.
+        if matches!(self.mode, Mode::Desktop) {
+            menu.window_id(self.window_id.unwrap_or(window::Id::RESERVED))
+                .on_surface_action(Message::Surface)
+        } else {
+            menu.window_id(window::Id::NONE)
+        }
+    }
+
     pub fn location_view(&self) -> Element<'_, Message> {
         //TODO: responsiveness is done in a hacky way, potentially move this to a custom widget?
         fn text_width<'a>(
@@ -5039,15 +5053,11 @@ impl Tab {
                     };
 
                     // Each breadcrumb carries the menu for its own ancestor index
-                    let mut context_menu =
+                    let context_menu =
                         widget::context_menu(mouse_area, Some(menu::location_context_menu(index)))
                             .on_open(Message::LocationContextMenuIndex(Some(index)))
-                            .on_close(Message::LocationContextMenuIndex(None))
-                            .on_surface_action(Message::Surface);
-                    if let Some(window_id) = self.window_id {
-                        context_menu = context_menu.window_id(window_id);
-                    }
-                    children.push(self.dnd_dest(location, context_menu));
+                            .on_close(Message::LocationContextMenuIndex(None));
+                    children.push(self.dnd_dest(location, self.place_context_menu(context_menu)));
 
                     if overflow {
                         break;
@@ -6004,7 +6014,7 @@ impl Tab {
         };
 
         // Wrap the scrollable, not its content, so the popup anchors in window coordinates
-        let mut context_menu = widget::context_menu(
+        let context_menu = widget::context_menu(
             items_area,
             Some(menu::context_menu(
                 self,
@@ -6014,17 +6024,13 @@ impl Tab {
                 context_actions,
             )),
         )
-        .item_width(cosmic::widget::menu::ItemWidth::Uniform(360))
-        .on_surface_action(Message::Surface);
-        if let Some(window_id) = self.window_id {
-            context_menu = context_menu.window_id(window_id);
-        }
+        .item_width(cosmic::widget::menu::ItemWidth::Uniform(360));
 
         let mut tab_column = widget::column::with_capacity(3);
         if let Some(location_view) = location_view_opt {
             tab_column = tab_column.push(location_view);
         }
-        tab_column = tab_column.push(context_menu);
+        tab_column = tab_column.push(self.place_context_menu(context_menu));
         match &self.location {
             Location::Trash | Location::Search(SearchLocation::Trash, ..) => {
                 if let Some(items) = self.items_opt()

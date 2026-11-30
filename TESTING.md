@@ -184,6 +184,30 @@ cargo test --locked --lib operation::
 - [ ] Drag-and-drop into Firefox works
 
 
+## Command routing and context menus
+
+Run the action unit tests to check each application command's dispatch from a
+context menu, its message and arguments, and its behavior with an explicit
+tab or the active tab. Adding an action requires a routing test.
+
+```sh
+cargo test --locked --all-features app::action_tests
+```
+
+The menu replay uses Xvfb, Python with Xlib and Pillow, xclip, and Tesseract.
+It opens menus repeatedly, dismisses them with Escape or an outside click,
+checks that the covered list rows repaint, and opens the selected folder in
+a new tab. Use the patched toolkit described in the accessibility branch to
+exercise the press-state reset. Supply Weston with its X11 backend to test
+Files as a native Wayland client inside a private compositor.
+
+```sh
+python3 scripts/check-context-menus.py --binary target/release/cosmic-files
+python3 scripts/check-context-menus.py --binary target/release/cosmic-files --weston weston
+```
+
+Pass `--evidence` with a new directory to retain the screenshots and logs.
+
 ## Experimental local filename index
 
 The Linux-only index is disabled in the default build and accepts up to three

@@ -309,6 +309,148 @@ impl Action {
     }
 }
 
+#[cfg(test)]
+mod action_tests {
+    use super::{Action, ContextPage, Message, Tab, tab};
+    use cosmic::widget::segmented_button;
+
+    // The exhaustive match requires each new action to have a test case.
+    // Construct the expected message separately and check its payload as well.
+    macro_rules! check_routes {
+        ($target:ident; $($(#[$meta:meta])* $action:ident $(($($argument:expr),+))? => $message:expr),+ $(,)?) => {
+            fn covered(action: Action) {
+                match action {
+                    $($(#[$meta])* Action::$action $(($(check_routes!(@ignore $argument)),+))? => {}),+
+                }
+            }
+            paste::paste! {
+                $(
+                    $(#[$meta])*
+                    #[test]
+                    fn [<route_ $action:snake>]() {
+                        check_route(Action::$action $(($($argument),+))?, |$target| {
+                            let _ = $target;
+                            $message
+                        });
+                    }
+                )+
+            }
+        };
+        (@ignore $argument:expr) => { _ };
+    }
+
+    // Context-menu clicks start in the tab. Keyboard and header actions use
+    // the same Action type directly from the window.
+    fn check_route(action: Action, expected: impl Fn(Option<segmented_button::Entity>) -> Message) {
+        covered(action);
+        let mut tabs = segmented_button::Model::<segmented_button::SingleSelect>::default();
+        let entity = tabs.insert().id();
+        let mut tab = Tab::new(
+            crate::location::Location::Recents,
+            Default::default(),
+            Default::default(),
+            None,
+            cosmic::widget::Id::unique(),
+            None,
+        );
+        let commands = tab.update(tab::Message::ContextAction(action), Default::default());
+        let mut dispatched = commands.iter().filter_map(|command| match command {
+            tab::Command::Action(action) => Some(*action),
+            _ => None,
+        });
+        assert_eq!(dispatched.next(), Some(action), "context menu dispatch");
+        assert_eq!(dispatched.next(), None, "duplicated context menu dispatch");
+        for target in [None, Some(entity)] {
+            let actual = action.message(target);
+            let expected = expected(target);
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{action:?}");
+        }
+    }
+
+    use tab::HeadingOptions::{Modified, Size};
+
+    check_routes! { target;
+                About => Message::ToggleContextPage(ContextPage::About),
+                AddToSidebar => Message::AddToSidebar(target),
+                Compress => Message::Compress(target),
+                Copy => Message::Copy(target),
+                CopyPath => Message::CopyPath(target),
+                CopyTo => Message::CopyTo(target),
+                Cut => Message::Cut(target),
+                CosmicSettingsDesktop => Message::CosmicSettings("desktop"),
+                CosmicSettingsDisplays => Message::CosmicSettings("displays"),
+                CosmicSettingsWallpaper => Message::CosmicSettings("wallpaper"),
+                DesktopViewOptions => Message::DesktopViewOptions,
+                Delete => Message::Delete(target),
+                EditHistory => Message::ToggleContextPage(ContextPage::EditHistory),
+                EditLocation => Message::TabMessage(target, tab::Message::EditLocationEnable),
+                Eject => Message::Eject,
+                EmptyTrash => Message::TabMessage(None, tab::Message::EmptyTrash),
+                #[cfg(feature = "desktop")]
+                ExecEntryAction(7) =>
+                    Message::TabMessage(target, tab::Message::ExecEntryAction(None, 7)),
+                ExtractHere => Message::ExtractHere(target),
+                ExtractTo => Message::ExtractTo(target),
+                FolderFilter => Message::TabMessage(target, tab::Message::FolderFilterActivate),
+                Gallery => Message::TabMessage(target, tab::Message::GalleryToggle),
+                HistoryNext => Message::TabMessage(target, tab::Message::GoNext),
+                HistoryPrevious => Message::TabMessage(target, tab::Message::GoPrevious),
+                ItemDown => Message::TabMessage(target, tab::Message::ItemDown),
+                ItemLeft => Message::TabMessage(target, tab::Message::ItemLeft),
+                ItemPageDown => Message::TabMessage(target, tab::Message::ItemPageDown),
+                ItemPageUp => Message::TabMessage(target, tab::Message::ItemPageUp),
+                ItemRight => Message::TabMessage(target, tab::Message::ItemRight),
+                ItemUp => Message::TabMessage(target, tab::Message::ItemUp),
+                LocationUp => Message::TabMessage(target, tab::Message::LocationUp),
+                MoveTo => Message::MoveTo(target),
+                NewFile => Message::NewItem(target, false),
+                NewFolder => Message::NewItem(target, true),
+                Open => Message::TabMessage(target, tab::Message::Open(None)),
+                OpenInNewTab => Message::OpenInNewTab(target),
+                OpenInNewWindow => Message::OpenInNewWindow(target),
+                OpenItemLocation => Message::OpenItemLocation(target),
+                OpenTerminal => Message::OpenTerminal(target),
+                OpenWith => Message::OpenWithDialog(target),
+                RunContextAction(11) => Message::TabMessage(target, tab::Message::RunContextAction(11)),
+                Paste => Message::Paste(target),
+                PermanentlyDelete => Message::PermanentlyDelete(target),
+                PinContainingFolder => Message::PinContainingFolder(target),
+                Preview => Message::Preview(target),
+                Reload => Message::TabMessage(target, tab::Message::Reload),
+                RemoveFromRecents => Message::RemoveFromRecents(target),
+                Rename => Message::Rename(target),
+                RestoreFromTrash => Message::RestoreFromTrash(target),
+                SearchActivate => Message::SearchActivate,
+                SelectFirst => Message::TabMessage(target, tab::Message::SelectFirst),
+                SelectLast => Message::TabMessage(target, tab::Message::SelectLast),
+                SelectAll => Message::TabMessage(target, tab::Message::SelectAll),
+                SetSort(Modified, false) =>
+                    Message::TabMessage(target, tab::Message::SetSort(Modified, false)),
+                Settings => Message::ToggleContextPage(ContextPage::Settings),
+                TabClose => Message::TabClose(target),
+                TabNew => Message::TabNew,
+                TabNext => Message::TabNext,
+                TabPrev => Message::TabPrev,
+                TabReopen => Message::TabReopen,
+                RestoreWorkspace => Message::RestoreWorkspace,
+                ClearWorkspace => Message::ClearWorkspace,
+                SplitToggle => Message::SplitToggle,
+                FocusOtherPane => Message::FocusOtherPane,
+                SwapPanes => Message::SwapPanes,
+                TabViewGrid => Message::TabView(target, tab::View::Grid),
+                TabViewList => Message::TabView(target, tab::View::List),
+                ToggleFoldersFirst => Message::ToggleFoldersFirst,
+                ToggleShowHidden => Message::ToggleShowHidden,
+                ToggleSort(Size) => Message::TabMessage(target, tab::Message::ToggleSort(Size)),
+                WindowClose => Message::WindowClose,
+                WindowNew => Message::WindowNew,
+                ZoomDefault => Message::ZoomDefault(target),
+                ZoomIn => Message::ZoomIn(target),
+                ZoomOut => Message::ZoomOut(target),
+                Recents => Message::Recents,
+    }
+}
+
 impl MenuAction for Action {
     type Message = Message;
 
@@ -4602,7 +4744,7 @@ impl Application for App {
 
         let nav_model = self.nav_model()?;
 
-        let mut nav = cosmic::widget::nav_bar(nav_model, |entity| {
+        let nav = cosmic::widget::nav_bar(nav_model, |entity| {
             cosmic::Action::Cosmic(cosmic::app::Action::NavBar(entity))
         })
         .drag_id(self.nav_drag_id)
@@ -4619,13 +4761,7 @@ impl Application for App {
         .context_menu(self.nav_context_menu())
         .close_icon(icon::from_name("media-eject-symbolic").size(16).icon());
 
-        #[cfg(feature = "wayland")]
-        {
-            nav = nav
-                .window_id_maybe(self.core().main_window_id())
-                .on_surface_action(|action| cosmic::Action::Surface(action.flatten()))
-        }
-
+        // Like the file-list menus, folder shortcuts use the window overlay.
         let mut nav = nav.into_container();
 
         if !self.core.is_condensed() {

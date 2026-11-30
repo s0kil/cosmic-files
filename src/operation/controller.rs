@@ -16,6 +16,7 @@ pub enum ControllerState {
 
 #[derive(Debug)]
 struct ControllerInner {
+    operation_id: Option<u64>,
     state: AtomicU16,
     progress: AtomicF32,
     notify: Notify,
@@ -29,18 +30,41 @@ pub struct Controller {
 
 impl Default for Controller {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Controller {
+    fn new(operation_id: Option<u64>) -> Self {
         Self {
             primary: true,
             inner: Arc::new(ControllerInner {
+                operation_id,
                 state: AtomicU16::new(ControllerState::Running.into()),
                 progress: AtomicF32::new(0.0),
                 notify: Notify::new(),
             }),
         }
     }
-}
 
-impl Controller {
+    pub(crate) fn for_operation(id: u64) -> Self {
+        Self::new(Some(id))
+    }
+
+    pub(super) fn operation_id(&self) -> Option<u64> {
+        self.inner.operation_id
+    }
+
+    pub(super) async fn until_cancelled(&self) {
+        loop {
+            let notified = self.inner.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub async fn check(&self) -> Result<(), ControllerState> {
         loop {
             let notified = self.inner.notify.notified();

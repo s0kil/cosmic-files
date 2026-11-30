@@ -463,9 +463,11 @@ impl Context {
                             .contains(&SourceGuard::new(PathBuf::new(), &metadata))
                     })
                 }));
+        let remaining_conflicts = self.remaining_conflicts;
+        self.remaining_conflicts = remaining_conflicts.saturating_sub(1);
         let replace_result = match self.replace_result_opt {
             Some(result) if can_replace || matches!(result, ReplaceResult::Skip(_)) => result,
-            _ => (self.on_replace)(op, self.remaining_conflicts, can_replace).await,
+            _ => (self.on_replace)(op, remaining_conflicts, can_replace).await,
         };
 
         match replace_result {

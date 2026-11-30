@@ -118,9 +118,6 @@ static FAVORITE_PATH_ERROR_REMOVE_BUTTON_ID: LazyLock<widget::Id> =
 static MOUNT_ERROR_TRY_AGAIN_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("mount-error-try-again-button"));
 
-pub(crate) static REPLACE_BUTTON_ID: LazyLock<widget::Id> =
-    LazyLock::new(|| widget::Id::new("replace-button"));
-
 #[derive(Clone, Debug)]
 pub enum Mode {
     App,
@@ -497,7 +494,8 @@ pub enum Message {
     RescanTrash,
     RemoveFromRecents(Option<Entity>),
     Rename(Option<Entity>),
-    ReplaceResult(ReplaceResult),
+    ReplaceScope(widget::Id, bool),
+    ReplaceResult(widget::Id, ReplaceResult),
     RestoreFromTrash(Option<Entity>),
     SaveSortNames,
     ScrollTab(i16),
@@ -665,11 +663,12 @@ pub enum DialogPage {
         dir: bool,
     },
     Replace {
+        request_id: widget::Id,
+        operation_id: Option<u64>,
         from: Box<Item>,
         to: Box<Item>,
-        multiple: bool,
+        can_apply_to_remaining: bool,
         apply_to_all: bool,
-        conflict_count: usize,
         can_replace: bool,
         tx: mpsc::Sender<ReplaceResult>,
     },
@@ -763,13 +762,16 @@ impl DialogPages {
     }
 
     pub fn push_back(&mut self, page: DialogPage) -> Task<Message> {
-        let task = if self.pages.is_empty() {
-            Task::done(cosmic::Action::App(Message::DesktopDialogs(true)))
+        let first = self.pages.is_empty();
+        self.pages.push_back(page);
+        if first {
+            Task::batch([
+                Task::done(cosmic::Action::App(Message::DesktopDialogs(true))),
+                self.focus_current_conflict(),
+            ])
         } else {
             Task::none()
-        };
-        self.pages.push_back(page);
-        task
+        }
     }
 
     pub fn push_front(&mut self, page: DialogPage) -> Task<Message> {
@@ -785,12 +787,43 @@ impl DialogPages {
     #[must_use]
     pub fn pop_front(&mut self) -> Option<(DialogPage, Task<Message>)> {
         let page = self.pages.pop_front()?;
-        let task = if self.pages.is_empty() {
+        Some((page, self.after_front_changed()))
+    }
+
+    fn focus_current_conflict(&self) -> Task<Message> {
+        match self.front() {
+            Some(DialogPage::Replace { request_id, .. }) => focus(request_id.clone()),
+            _ => Task::none(),
+        }
+    }
+
+    fn after_front_changed(&self) -> Task<Message> {
+        if self.pages.is_empty() {
             Task::done(cosmic::Action::App(Message::DesktopDialogs(false)))
         } else {
-            Task::none()
+            self.focus_current_conflict()
+        }
+    }
+
+    fn discard_conflicts(&mut self, id: Option<u64>) -> Task<Message> {
+        let matches_job = |page: &DialogPage| {
+            matches!(page, DialogPage::Replace { operation_id: Some(operation), .. }
+                if id.is_none_or(|id| id == *operation))
         };
-        Some((page, task))
+        let front_changed = self.front().is_some_and(matches_job);
+        self.pages.retain(|page| !matches_job(page));
+        if front_changed {
+            self.after_front_changed()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn waiting_for_conflict(&self, id: u64) -> bool {
+        self.pages.iter().any(|page| {
+            matches!(page, DialogPage::Replace { operation_id: Some(operation), .. }
+                if id == *operation)
+        })
     }
 
     pub fn update_front(&mut self, page: DialogPage) {
@@ -1013,6 +1046,79 @@ mod closed_tab_tests {
             },
         )
         .0
+    }
+
+    #[tokio::test]
+    async fn conflict_responses_cannot_answer_the_next_transfer() -> io::Result<()> {
+        let mut app = app_for_tabs();
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("report.txt");
+        fs::write(&path, b"original")?;
+        let item = item_from_path(path, IconSizes::default()).map_err(io::Error::other)?;
+
+        let mut prompts = Vec::new();
+        for id in [10, 11, 12] {
+            let operation = Operation::Copy {
+                paths: vec![],
+                to: fixture.path().to_path_buf(),
+            };
+            app.pending_operations
+                .insert(id, (operation, Controller::for_operation(id)));
+            let (tx, rx) = mpsc::channel(1);
+            let request_id = widget::Id::unique();
+            let _ = app.push_dialog(
+                DialogPage::Replace {
+                    request_id: request_id.clone(),
+                    operation_id: Some(id),
+                    from: Box::new(item.clone()),
+                    to: Box::new(item.clone()),
+                    can_apply_to_remaining: id != 12,
+                    apply_to_all: false,
+                    can_replace: true,
+                    tx,
+                },
+                None,
+            );
+            prompts.push((request_id, rx));
+            assert!(app.dialog_pages.waiting_for_conflict(id));
+        }
+
+        let _ = app.update(Message::PendingCancel(11));
+        assert!(!app.dialog_pages.waiting_for_conflict(11));
+        assert!(matches!(
+            prompts[1].1.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        let _ = app.update(Message::ReplaceScope(prompts[0].0.clone(), true));
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(DialogPage::Replace {
+                apply_to_all: true,
+                ..
+            })
+        ));
+        let _ = app.update(Message::ReplaceResult(
+            prompts[0].0.clone(),
+            ReplaceResult::Skip(true),
+        ));
+        let _ = app.update(Message::ReplaceResult(
+            prompts[0].0.clone(),
+            ReplaceResult::Replace(true),
+        ));
+        let _ = app.update(Message::ReplaceScope(prompts[2].0.clone(), true));
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(DialogPage::Replace {
+                operation_id: Some(12),
+                apply_to_all: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            prompts[2].1.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        Ok(())
     }
 
     async fn deliver_tab_results(app: &mut App, tasks: Task<Message>) {
@@ -1585,6 +1691,7 @@ pub struct App {
     progress_operations: BTreeSet<u64>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, Controller, String)>,
+    cancelled_transfers: BTreeMap<u64, (Operation, usize, Vec<PathBuf>)>,
     #[cfg(feature = "a11y")]
     operation_announcement: OperationAnnouncement,
     search_id: widget::Id,
@@ -1624,6 +1731,17 @@ impl App {
     }
 
     fn push_dialog(&mut self, page: DialogPage, focus_id: Option<widget::Id>) -> Task<Message> {
+        if let DialogPage::Replace {
+            operation_id: Some(id),
+            ..
+        } = &page
+            && self
+                .pending_operations
+                .get(id)
+                .is_none_or(|(_, controller)| controller.is_cancelled())
+        {
+            return Task::none();
+        }
         let t = self.dialog_pages.push_back(page);
         if let Some(focus_id) = focus_id {
             Task::batch([t, focus(focus_id)])
@@ -2684,7 +2802,7 @@ impl App {
         local_destination: Option<PathBuf>,
     ) -> Task<Message> {
         let id = self.pending_operation_id;
-        let controller = Controller::default();
+        let controller = Controller::for_operation(id);
         let compio_tx = self.compio_tx.clone();
 
         self.pending_operation_id += 1;
@@ -2827,8 +2945,6 @@ impl App {
         let mut updated_paths = FxHashSet::default();
         let mut updated_trash = false;
         for (id, op_sel_pending) in completed {
-            op_sel.ignored.extend(op_sel_pending.ignored);
-            op_sel.selected.extend(op_sel_pending.selected);
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
                 let cancelled = controller.is_cancelled();
                 #[cfg(feature = "a11y")]
@@ -2909,6 +3025,7 @@ impl App {
                     self.complete_operations.insert(id, op);
                 } else {
                     self.progress_operations.remove(&id);
+                    self.record_cancelled_transfer(id, op, &op_sel_pending.selected);
                     commands.push(
                         self.toasts
                             .push(widget::toaster::Toast::new(fl!("cancelled")))
@@ -2916,6 +3033,8 @@ impl App {
                     );
                 }
             }
+            op_sel.ignored.extend(op_sel_pending.ignored);
+            op_sel.selected.extend(op_sel_pending.selected);
         }
         // Close progress notification if all relevant operations are finished
         if !self
@@ -2938,6 +3057,15 @@ impl App {
         commands.push(self.refresh_affected_searches(&updated_paths, updated_trash));
 
         Task::batch(commands)
+    }
+
+    fn record_cancelled_transfer(&mut self, id: u64, op: Operation, placed: &[PathBuf]) {
+        if matches!(op, Operation::Copy { .. } | Operation::Move { .. }) {
+            self.cancelled_transfers.insert(
+                id,
+                (op, placed.len(), placed.iter().take(3).cloned().collect()),
+            );
+        }
     }
 
     fn handle_operation_errors(&mut self, errors: Vec<(u64, OperationError)>) -> Task<Message> {
@@ -2980,6 +3108,7 @@ impl App {
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
                 self.progress_operations.remove(&id);
                 if controller.is_cancelled() {
+                    self.record_cancelled_transfer(id, op, &err.selection.selected);
                     #[cfg(feature = "a11y")]
                     tasks.push(
                         self.operation_announcement
@@ -3838,6 +3967,23 @@ impl App {
             let mut section = widget::settings::section().title(fl!("pending"));
             for (id, (op, controller)) in self.pending_operations.iter().rev() {
                 let progress = controller.progress();
+                let waiting = self.dialog_pages.waiting_for_conflict(*id);
+                if waiting {
+                    section =
+                        section.add(
+                            widget::column::with_children([
+                                widget::text::body(op.pending_text_with_progress(fl!(
+                                    "operation-waiting-for-conflict"
+                                )))
+                                .into(),
+                                widget::button::standard(fl!("cancel"))
+                                    .on_press(Message::PendingCancel(*id))
+                                    .into(),
+                            ])
+                            .spacing(theme::spacing().space_xxs),
+                        );
+                    continue;
+                }
                 section = section.add(widget::column::with_children([
                     widget::row::with_children([
                         widget::determinate_linear(progress)
@@ -3900,6 +4046,26 @@ impl App {
             let mut section = widget::settings::section().title(fl!("complete"));
             for op in self.complete_operations.values().rev() {
                 section = section.add(widget::text::body(op.completed_text()));
+            }
+            children.push(section.into());
+        }
+
+        if !self.cancelled_transfers.is_empty() {
+            let mut section = widget::settings::section().title(fl!("cancelled"));
+            for (op, count, examples) in self.cancelled_transfers.values().rev() {
+                let mut summary = widget::column::with_children([
+                    widget::text::body(op.pending_text_with_progress(fl!("cancelled"))).into(),
+                    widget::text::body(if *count == 0 {
+                        fl!("transfer-cancelled-no-confirmed-output")
+                    } else {
+                        fl!("transfer-cancelled-placed", count = count.to_owned())
+                    })
+                    .into(),
+                ]);
+                for path in examples {
+                    summary = summary.push(widget::text::body(path.to_string_lossy().into_owned()));
+                }
+                section = section.add(summary.spacing(theme::spacing().space_xxs));
             }
             children.push(section.into());
         }
@@ -4285,6 +4451,7 @@ impl Application for App {
             progress_operations: BTreeSet::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
+            cancelled_transfers: BTreeMap::new(),
             #[cfg(feature = "a11y")]
             operation_announcement: OperationAnnouncement::new(),
             search_id: widget::Id::new("File Search"),
@@ -6484,6 +6651,7 @@ impl Application for App {
                 if let Some((_, controller)) = self.pending_operations.get(&id) {
                     controller.cancel();
                     self.progress_operations.remove(&id);
+                    return self.dialog_pages.discard_conflicts(Some(id));
                 }
             }
             Message::PendingCancelAll => {
@@ -6491,6 +6659,7 @@ impl Application for App {
                     controller.cancel();
                     self.progress_operations.remove(id);
                 }
+                return self.dialog_pages.discard_conflicts(None);
             }
             #[cfg(feature = "a11y")]
             Message::AnnounceOperations => {
@@ -6652,20 +6821,31 @@ impl Application for App {
                     }
                 }
             }
-            Message::ReplaceResult(replace_result) => {
-                if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
-                    match dialog_page {
-                        DialogPage::Replace { tx, .. } => {
-                            return Task::future(async move {
-                                let _ = tx.send(replace_result).await;
-                                cosmic::action::none()
-                            });
-                        }
-                        other => {
-                            log::warn!("tried to send replace result to the wrong dialog");
-                            return Task::batch([task, self.dialog_pages.push_front(other)]);
-                        }
-                    }
+            Message::ReplaceScope(request, apply) => {
+                if let Some(DialogPage::Replace {
+                    request_id,
+                    can_apply_to_remaining: true,
+                    apply_to_all,
+                    ..
+                }) = self.dialog_pages.front_mut()
+                    && *request_id == request
+                {
+                    *apply_to_all = apply;
+                }
+            }
+            Message::ReplaceResult(request, replace_result) => {
+                if matches!(self.dialog_pages.front(),
+                    Some(DialogPage::Replace { request_id, .. }) if *request_id == request)
+                    && let Some((DialogPage::Replace { tx, .. }, task)) =
+                        self.dialog_pages.pop_front()
+                {
+                    return Task::batch([
+                        task,
+                        Task::future(async move {
+                            let _ = tx.send(replace_result).await;
+                            cosmic::action::none()
+                        }),
+                    ]);
                 }
             }
             Message::RestoreFromTrash(entity_opt) => {
@@ -8844,15 +9024,16 @@ impl Application for App {
                     )
             }
             DialogPage::Replace {
+                request_id,
                 from,
                 to,
-                multiple,
+                can_apply_to_remaining,
                 apply_to_all,
-                conflict_count,
                 can_replace,
-                tx,
+                ..
             } => {
                 let military_time = self.config.tab.military_time;
+                let respond = |result| Message::ReplaceResult(request_id.clone(), result);
                 let dialog = widget::dialog()
                     .title(fl!("replace-title", filename = to.name.as_str()))
                     .body(if *can_replace {
@@ -8868,59 +9049,33 @@ impl Application for App {
                         from.replace_view(fl!("replace-with"), military_time)
                             .map(|x| Message::TabMessage(None, x)),
                     )
-                    .primary_action(
-                        widget::button::suggested(fl!("replace"))
-                            .on_press_maybe(can_replace.then_some(Message::ReplaceResult(
-                                ReplaceResult::Replace(*apply_to_all),
-                            )))
-                            .id(REPLACE_BUTTON_ID.clone()),
+                    .primary_action(widget::button::destructive(fl!("replace")).on_press_maybe(
+                        can_replace.then(|| respond(ReplaceResult::Replace(*apply_to_all))),
+                    ))
+                    .secondary_action(
+                        widget::button::standard(fl!("skip"))
+                            .on_press(respond(ReplaceResult::Skip(*apply_to_all))),
+                    )
+                    .tertiary_action(
+                        widget::row::with_children([
+                            widget::button::text(fl!("cancel"))
+                                .id(request_id.clone())
+                                .on_press(respond(ReplaceResult::Cancel))
+                                .into(),
+                            widget::button::text(fl!("keep-both"))
+                                .on_press(respond(ReplaceResult::KeepBoth))
+                                .into(),
+                        ])
+                        .spacing(theme::spacing().space_xxs),
                     );
-                if *multiple {
-                    dialog
-                        .control(
-                            widget::checkbox(*apply_to_all)
-                                .label(fl!(
-                                    "apply-replace-or-skip-to-all",
-                                    count = conflict_count.to_string()
-                                ))
-                                .on_toggle(|apply_to_all| {
-                                    Message::DialogUpdate(DialogPage::Replace {
-                                        from: from.clone(),
-                                        to: to.clone(),
-                                        multiple: *multiple,
-                                        apply_to_all,
-                                        conflict_count: *conflict_count,
-                                        can_replace: *can_replace,
-                                        tx: tx.clone(),
-                                    })
-                                }),
-                        )
-                        .secondary_action(
-                            widget::button::standard(fl!("skip")).on_press(Message::ReplaceResult(
-                                ReplaceResult::Skip(*apply_to_all),
-                            )),
-                        )
-                        .tertiary_action(
-                            widget::row::with_children([
-                                widget::button::text(fl!("cancel"))
-                                    .on_press(Message::ReplaceResult(ReplaceResult::Cancel))
-                                    .into(),
-                                widget::button::text(fl!("keep-both"))
-                                    .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth))
-                                    .into(),
-                            ])
-                            .spacing(theme::spacing().space_xxs),
-                        )
+                if *can_apply_to_remaining {
+                    dialog.control(
+                        widget::checkbox(*apply_to_all)
+                            .label(fl!("apply-conflict-choice-to-remaining"))
+                            .on_toggle(|apply| Message::ReplaceScope(request_id.clone(), apply)),
+                    )
                 } else {
                     dialog
-                        .secondary_action(
-                            widget::button::standard(fl!("cancel"))
-                                .on_press(Message::ReplaceResult(ReplaceResult::Cancel)),
-                        )
-                        .tertiary_action(
-                            widget::button::text(fl!("keep-both"))
-                                .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth)),
-                        )
                 }
             }
             DialogPage::SetExecutableAndLaunch { path } => {
@@ -8996,21 +9151,28 @@ impl Application for App {
         let mut title = String::new();
         let mut total_progress = 0.0;
         let mut count = 0;
+        let mut waiting = 0;
         let mut all_paused = true;
-        for (op, controller) in self.pending_operations.values() {
-            if !controller.is_paused() {
-                all_paused = false;
+        for id in &self.progress_operations {
+            let Some((op, controller)) = self.pending_operations.get(id) else {
+                continue;
+            };
+            if self.dialog_pages.waiting_for_conflict(*id) {
+                waiting += 1;
+                continue;
             }
-            if op.show_progress_notification() {
-                let progress = controller.progress();
-                if title.is_empty() {
-                    title = op.pending_text(progress, controller.state());
-                }
-                total_progress += progress;
-                count += 1;
+            all_paused &= controller.is_paused();
+            let progress = controller.progress();
+            if title.is_empty() {
+                title = op.pending_text(progress, controller.state());
             }
+            total_progress += progress;
+            count += 1;
         }
         let running = count;
+        if running == 0 && waiting == 0 {
+            return None;
+        }
         // Adjust the progress bar so it does not jump around when operations finish
         for id in &self.progress_operations {
             if self.complete_operations.contains_key(id) {
@@ -9019,7 +9181,7 @@ impl Application for App {
             }
         }
         let finished = count - running;
-        total_progress /= count as f32;
+        total_progress /= count.max(1) as f32;
         if running >= 1 && (running > 1 || finished > 0) {
             if finished > 0 {
                 title = fl!(
@@ -9043,7 +9205,9 @@ impl Application for App {
             .width(Length::Fill)
             .girth(progress_bar_height);
 
-        let container = widget::layer_container(widget::column::with_children([
+        let progress_row = if running == 0 {
+            widget::row::with_capacity(2).push(widget::space::horizontal())
+        } else {
             widget::row::with_children([
                 progress_bar.into(),
                 if all_paused {
@@ -9065,33 +9229,44 @@ impl Application for App {
                     )
                     .into()
                 },
-                widget::tooltip(
-                    widget::button::icon(icon::from_name("window-close-symbolic"))
-                        .on_press(Message::PendingCancelAll)
-                        .padding(8),
-                    widget::text::body(fl!("cancel")),
-                    widget::tooltip::Position::Top,
-                )
+            ])
+        }
+        .push(widget::tooltip(
+            widget::button::icon(icon::from_name("window-close-symbolic"))
+                .on_press(Message::PendingCancelAll)
+                .padding(8),
+            widget::text::body(fl!("cancel")),
+            widget::tooltip::Position::Top,
+        ))
+        .align_y(Alignment::Center);
+        let mut content = widget::column::with_capacity(5).push(progress_row);
+        if running > 0 {
+            content = content.push(widget::text::body(title));
+        }
+        if waiting > 0 {
+            content = content.push(widget::text::body(fl!(
+                "operations-waiting-for-conflict",
+                count = waiting
+            )));
+        }
+        let container = widget::layer_container(
+            content.extend([
+                widget::space::vertical().height(space_s).into(),
+                widget::row::with_children([
+                    widget::button::link(fl!("details"))
+                        .on_press(Message::ToggleContextPage(ContextPage::EditHistory))
+                        .padding(0)
+                        .trailing_icon(true)
+                        .into(),
+                    widget::space::horizontal().into(),
+                    widget::button::standard(fl!("dismiss"))
+                        .on_press(Message::PendingDismiss)
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
                 .into(),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
-            widget::text::body(title).into(),
-            widget::space::vertical().height(space_s).into(),
-            widget::row::with_children([
-                widget::button::link(fl!("details"))
-                    .on_press(Message::ToggleContextPage(ContextPage::EditHistory))
-                    .padding(0)
-                    .trailing_icon(true)
-                    .into(),
-                widget::space::horizontal().into(),
-                widget::button::standard(fl!("dismiss"))
-                    .on_press(Message::PendingDismiss)
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
-        ]))
+            ]),
+        )
         .padding([8, space_xs])
         .layer(cosmic_theme::Layer::Primary);
 

@@ -110,6 +110,7 @@ original-file = Originaldatei
 replace-with = Ersetzen mit
 apply-to-all = Auf alle anwenden
 keep-both = Beide behalten
+apply-conflict-choice-to-remaining = Ersetzen oder Überspringen auf weitere Konflikte dieser Übertragung anwenden
 skip = Überspringen
 
 ## Dialog zum Festlegen als ausführbar und starten
@@ -444,3 +445,13 @@ error = Fehler
 sidebar-label = Bezeichnung der Seitenleiste
 search-application = Nach App-Name suchen
 change-sidebar-label = Bezeichnung der Seitenleiste ändern
+operation-waiting-for-conflict = Wartet auf eine Entscheidung zum Dateikonflikt
+operations-waiting-for-conflict = { $count ->
+    [one] Ein Vorgang wartet auf eine Entscheidung zum Dateikonflikt
+   *[other] { $count } Vorgänge warten auf Entscheidungen zu Dateikonflikten
+    }
+transfer-cancelled-no-confirmed-output = Es wurde kein Element auf oberster Ebene als abgelegt bestätigt.
+transfer-cancelled-placed = { $count ->
+    [one] Ein Element auf oberster Ebene wurde abgelegt. Der Ordner kann unvollständig sein.
+   *[other] { $count } Elemente auf oberster Ebene wurden abgelegt. Ordner können unvollständig sein.
+    }

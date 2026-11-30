@@ -4620,7 +4620,7 @@ impl Tab {
         {
             let announcement = fl!(
                 "gallery-preview-announcement",
-                filename = name.unwrap_or_default(),
+                filename = item.map_or("", |item| item.name.as_str()),
                 status = status
                     .clone()
                     .unwrap_or_else(|| fl!("gallery-preview-ready"))

@@ -311,7 +311,7 @@ impl Action {
 
 #[cfg(test)]
 mod action_tests {
-    use super::{Action, ContextPage, Message, NavMenuAction, SavedSearchId, Tab, tab};
+    use super::{Action, ContextPage, Message, NavMenuAction, SavedSearch, Tab, tab};
     use cosmic::widget::menu::action::MenuAction;
     use cosmic::widget::segmented_button;
 
@@ -374,10 +374,18 @@ mod action_tests {
     }
 
     #[test]
-    fn sidebar_routes_preserve_the_command_and_its_target() {
+    fn sidebar_routes_preserve_the_command_and_its_target() -> std::io::Result<()> {
         let mut sidebar = segmented_button::Model::<segmented_button::SingleSelect>::default();
         let entity = sidebar.insert().id();
-        let search: SavedSearchId = ron::from_str("7").unwrap();
+        let fixture = tempfile::tempdir()?;
+        let search = SavedSearch::capture(
+            "Budget".into(),
+            fixture.path(),
+            "budget".into(),
+            false,
+            Default::default(),
+        )?
+        .id;
         use NavMenuAction::*;
         for action in [
             ClearRecents,
@@ -400,6 +408,7 @@ mod action_tests {
             };
             assert_eq!(dispatched, action);
         }
+        Ok(())
     }
 
     use tab::HeadingOptions::{Modified, Size};

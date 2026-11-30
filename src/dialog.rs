@@ -1918,6 +1918,7 @@ impl Application for App {
                         parent,
                         mut items,
                         error,
+                        ..
                     } = scanned;
                     let location_changed = self.tab.location != location;
                     self.tab.apply_scan_location(location, ancestors, title);

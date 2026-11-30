@@ -10,8 +10,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .on_progress(|op, progress| {
             println!("{:?}: {:?}", op.to, progress);
         })
-        .on_replace(|op, conflicting_count| {
+        .on_replace(|op, conflicting_count, can_replace| {
             Box::pin(async move {
+                if !can_replace {
+                    println!(
+                        "skip {:?}, which was already placed by this transfer",
+                        op.to
+                    );
+                    return ReplaceResult::Skip(false);
+                }
                 println!(
                     "replace {:?}? (y/N) [conflicting: {}]",
                     op.to, conflicting_count

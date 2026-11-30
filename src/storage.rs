@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 use notify_debouncer_full::notify::{self, RecommendedWatcher};
 use notify_debouncer_full::{DebouncedEvent, Debouncer, RecommendedCache};
@@ -10,6 +11,7 @@ use rustc_hash::FxHashSet;
 use tokio::sync::Semaphore;
 
 use crate::location::Location;
+use crate::operation::SourceGuard;
 
 const MAX_LOCAL_WORKERS: usize = 4;
 const MAX_MOUNT_WORKERS: usize = 4;
@@ -87,7 +89,74 @@ struct MountPoint {
     path: PathBuf,
     device: String,
     #[cfg(target_os = "linux")]
+    id: u64,
+    #[cfg(target_os = "linux")]
     filesystem: String,
+}
+
+/// Observation of a directory from an in-memory tab. A mount ID is only
+/// meaningful within this boot and mount namespace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DirectoryIdentity {
+    entry: SourceGuard,
+    mount_id: Option<u64>,
+}
+
+impl DirectoryIdentity {
+    pub(crate) fn from_metadata(path: &Path, metadata: &fs::Metadata) -> Option<Self> {
+        if !path.is_absolute() || !metadata.is_dir() {
+            return None;
+        }
+        #[cfg(not(unix))]
+        metadata.created().ok()?;
+        let path = path.components().collect::<PathBuf>();
+        let mount_id = tab_mount_id(&path).ok()?;
+        Some(Self {
+            entry: SourceGuard::new(path, metadata),
+            mount_id,
+        })
+    }
+
+    pub(crate) fn revalidate(&self) -> io::Result<PathBuf> {
+        let path = self.entry.path();
+        if tab_mount_id(path)? != self.mount_id {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        // Do not resolve through a new symlink to a different mount or folder.
+        let mut checked = PathBuf::new();
+        for component in path.components() {
+            checked.push(component.as_os_str());
+            let metadata = checked.symlink_metadata()?;
+            if !metadata.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            if checked == path && self.entry.matches_metadata(&metadata) {
+                return Ok(checked);
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tab_mount_id(path: &Path) -> io::Result<Option<u64>> {
+    let mountinfo = fs::read("/proc/self/mountinfo")?;
+    let mounts = parse_mount_points(&mountinfo);
+    let mut matching = mounts.iter().filter(|mount| path.starts_with(&mount.path));
+    let mount = matching.next().ok_or(io::ErrorKind::NotFound)?;
+    if mount.filesystem == "autofs"
+        || matching
+            .next()
+            .is_some_and(|other| other.path == mount.path)
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(Some(mount.id))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tab_mount_id(_path: &Path) -> io::Result<Option<u64>> {
+    Ok(None)
 }
 
 struct MountCache {
@@ -212,12 +281,14 @@ fn removable_block_device(device: &str) -> bool {
 
 /// Mounts nested beneath a chosen search root, including same-device binds.
 #[cfg(target_os = "linux")]
-pub(crate) fn nested_mount_paths(root: &Path) -> std::collections::HashSet<PathBuf> {
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+pub(crate) fn nested_mount_paths(
+    root: &Path,
+    resolved: &Path,
+) -> std::collections::HashSet<PathBuf> {
     read_mount_points()
         .iter()
         .filter_map(|point| {
-            let relative = point.path.strip_prefix(&canonical).ok()?;
+            let relative = point.path.strip_prefix(resolved).ok()?;
             (!relative.as_os_str().is_empty()).then(|| root.join(relative))
         })
         .collect()
@@ -232,7 +303,8 @@ fn parse_mount_points(mountinfo: &[u8]) -> Vec<MountPoint> {
     let mut points: Vec<_> = lines
         .filter_map(|line| {
             let mut fields = line.split(|&byte| byte == b' ');
-            let device = std::str::from_utf8(fields.nth(2)?).ok()?;
+            let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+            let device = std::str::from_utf8(fields.nth(1)?).ok()?;
             let path_field = fields.nth(1)?;
             fields.find(|&field| field == b"-")?;
             let filesystem = std::str::from_utf8(fields.next()?).ok()?.to_owned();
@@ -253,6 +325,7 @@ fn parse_mount_points(mountinfo: &[u8]) -> Vec<MountPoint> {
             path.is_absolute().then(|| MountPoint {
                 path,
                 device: device.to_owned(),
+                id,
                 filesystem,
             })
         })

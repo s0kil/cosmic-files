@@ -1,15 +1,17 @@
 // This experimental index stays in memory. Each lookup verifies coverage.
 // A changed directory triggers a direct search and rebuild.
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-use super::{SearchOutcome, SearchSource, SearchTraversal, WalkObservation, search_path};
-use crate::item::{FsKind, SearchItem};
+use super::{
+    PathSearch, SearchOutcome, SearchProgress, SearchSource, SearchTraversal, WalkObservation,
+    search_path,
+};
+use crate::item::SearchItem;
 use crate::search_match::{RankKey, SearchMatcher};
 
 const MAX_ROOTS: usize = 3;
@@ -61,9 +63,16 @@ struct DirectoryStamp {
 }
 
 impl DirectoryStamp {
-    fn read(path: &Path) -> Option<Self> {
+    fn read(path: &Path, running: &impl Fn() -> bool) -> Option<Self> {
+        if !running() {
+            return None;
+        }
+        let listing = fs::symlink_metadata(path).ok()?;
+        if !listing.is_dir() || !running() {
+            return None;
+        }
         Some(Self {
-            listing: fs::metadata(path).ok()?.into(),
+            listing: listing.into(),
             hidden: fs::symlink_metadata(path.join(".hidden"))
                 .ok()
                 .map(Into::into),
@@ -76,16 +85,22 @@ struct Snapshot {
     paths: Vec<PathBuf>,
     directories: Vec<(PathBuf, DirectoryStamp)>,
     mount_boundaries: HashSet<PathBuf>,
+    excluded_mounts: usize,
 }
 
 impl Snapshot {
-    fn still_valid(&self, root: &Path, running: &impl Fn() -> bool) -> bool {
-        crate::storage::nested_mount_paths(root) == self.mount_boundaries
+    fn still_valid(
+        &self,
+        mount_boundaries: &HashSet<PathBuf>,
+        running: &impl Fn() -> bool,
+    ) -> bool {
+        *mount_boundaries == self.mount_boundaries
             && self.directories.iter().all(|(path, stamp)| {
-                running()
-                    && DirectoryStamp::read(path).as_ref() == Some(stamp)
+                DirectoryStamp::read(path, running).as_ref() == Some(stamp)
+                    && running()
                     && fs::read_dir(path).is_ok()
             })
+            && running()
     }
 }
 
@@ -106,7 +121,7 @@ impl Capture {
         }
     }
 
-    fn record(&mut self, observation: WalkObservation<'_>) -> bool {
+    fn record(&mut self, observation: WalkObservation<'_>, running: &impl Fn() -> bool) -> bool {
         let path = match observation {
             WalkObservation::Directory(path) | WalkObservation::Entry(path) => path,
         };
@@ -122,7 +137,7 @@ impl Capture {
 
         match observation {
             WalkObservation::Directory(path) => {
-                let Some(stamp) = DirectoryStamp::read(path) else {
+                let Some(stamp) = DirectoryStamp::read(path, running) else {
                     self.available = false;
                     return false;
                 };
@@ -134,64 +149,128 @@ impl Capture {
     }
 }
 
+fn eligible_root(root: &Path, running: &impl Fn() -> bool) -> Option<(PathBuf, Metadata)> {
+    use crate::storage::check_persistent_mounts;
+
+    if !running()
+        || !root.is_absolute()
+        || root.components().any(|part| part == Component::ParentDir)
+        || check_persistent_mounts(root).is_err()
+    {
+        return None;
+    }
+
+    // Do not follow an alias during index admission. The direct scanner can
+    // still handle it as an explicitly selected search root.
+    let mut prefix = PathBuf::new();
+    for part in root.components() {
+        prefix.push(part);
+        if !running()
+            || !prefix
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return None;
+        }
+    }
+    if !running() {
+        return None;
+    }
+    let resolved = root.canonicalize().ok()?;
+    if !running() || check_persistent_mounts(&resolved).is_err() || !running() {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(&resolved).ok()?;
+    metadata.is_dir().then_some((resolved, metadata))
+}
+
 pub(super) fn search(
     root: &Path,
     matcher: &SearchMatcher,
     running: &impl Fn() -> bool,
     hit: &mut impl FnMut(RankKey, SearchItem) -> bool,
-    source: &Cell<SearchSource>,
+    progress: &SearchProgress,
 ) -> SearchOutcome {
-    let local = fs::metadata(root)
-        .is_ok_and(|metadata| metadata.is_dir() && FsKind::new(&metadata) == FsKind::Local);
-    if !local {
-        source.set(SearchSource::IndexDegraded);
+    let resolved = eligible_root(root, running);
+    if !running() {
+        return SearchOutcome::Stopped;
+    }
+    let Some((resolved, metadata)) = resolved else {
+        SNAPSHOTS.lock().unwrap().remove(root);
+        progress.source.set(SearchSource::IndexDegraded);
         return search_path(
-            root,
+            &PathSearch::new(root, false, SearchTraversal::Recursive, running),
             matcher,
-            false,
-            SearchTraversal::Recursive,
+            progress,
             running,
             hit,
             None,
         );
+    };
+
+    let observed = progress.observe_directory(&resolved, &metadata);
+    if !running() {
+        return SearchOutcome::Stopped;
     }
+    if let Err(outcome) = observed {
+        SNAPSHOTS.lock().unwrap().remove(root);
+        return outcome;
+    }
+
+    let search = PathSearch {
+        root,
+        show_hidden: false,
+        traversal: SearchTraversal::Recursive,
+        mount_paths: crate::storage::nested_mount_paths(root, &resolved),
+    };
 
     let old = SNAPSHOTS.lock().unwrap().get(root).cloned();
     if let Some(snapshot) = old {
-        if snapshot.still_valid(root, running) {
-            source.set(SearchSource::Indexed {
+        if snapshot.still_valid(&search.mount_paths, running) {
+            progress.source.set(SearchSource::Indexed {
                 entries: snapshot.paths.len(),
                 age_seconds: snapshot.verified_at.elapsed().as_secs(),
             });
+            progress.excluded_mounts.set(snapshot.excluded_mounts);
             return replay(&snapshot, matcher, running, hit);
         }
-        SNAPSHOTS.lock().unwrap().remove(root);
         if !running() {
             return SearchOutcome::Stopped;
         }
+        let mut cache = SNAPSHOTS.lock().unwrap();
+        if cache
+            .get(root)
+            .is_some_and(|old| Arc::ptr_eq(old, &snapshot))
+        {
+            cache.remove(root);
+        }
     }
 
-    source.set(SearchSource::DirectIndexRebuild);
+    progress.source.set(SearchSource::DirectIndexRebuild);
     let started = Instant::now();
     let mut capture = Capture::new();
-    let mount_boundaries = crate::storage::nested_mount_paths(root);
     let outcome = search_path(
-        root,
+        &search,
         matcher,
-        false,
-        SearchTraversal::Recursive,
+        progress,
         running,
         hit,
-        Some(&mut |observation| capture.record(observation)),
+        Some(&mut |observation| capture.record(observation, running)),
     );
-    if outcome == SearchOutcome::Complete && capture.available && running() {
+    if outcome == SearchOutcome::Complete
+        && capture.available
+        && eligible_root(root, running).is_some_and(|(path, _)| path == resolved)
+        && running()
+    {
         let snapshot = Snapshot {
             verified_at: Instant::now(),
             paths: capture.paths,
             directories: capture.directories,
-            mount_boundaries,
+            mount_boundaries: search.mount_paths,
+            excluded_mounts: progress.excluded_mounts.get(),
         };
-        if snapshot.still_valid(root, running) {
+        let current_mounts = crate::storage::nested_mount_paths(root, &resolved);
+        if snapshot.still_valid(&current_mounts, running) {
             log::trace!(
                 "search index rebuilt entries={} directories={} estimated_bytes={} elapsed={:?}",
                 snapshot.paths.len(),
@@ -206,8 +285,12 @@ pub(super) fn search(
             }
         }
     }
-    source.set(SearchSource::IndexDegraded);
-    outcome
+    progress.source.set(SearchSource::IndexDegraded);
+    if running() {
+        outcome
+    } else {
+        SearchOutcome::Stopped
+    }
 }
 
 fn replay(
@@ -227,7 +310,11 @@ fn replay(
         let Some(quality) = matcher.match_name(name) else {
             continue;
         };
-        let Ok(metadata) = fs::symlink_metadata(path) else {
+        let metadata = fs::symlink_metadata(path);
+        if !running() {
+            return SearchOutcome::Stopped;
+        }
+        let Ok(metadata) = metadata else {
             outcome = SearchOutcome::Partial;
             continue;
         };
@@ -249,11 +336,13 @@ mod tests {
     use std::fs::{File, FileTimes};
     use std::time::{Duration, SystemTime};
 
+    static SNAPSHOT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn query(
         root: &Path,
         text: &str,
     ) -> (SearchOutcome, SearchSource, BTreeMap<PathBuf, SystemTime>) {
-        let source = Cell::new(SearchSource::Direct);
+        let progress = SearchProgress::default();
         let mut hits = BTreeMap::new();
         let outcome = search(
             root,
@@ -269,16 +358,19 @@ mod tests {
                 );
                 true
             },
-            &source,
+            &progress,
         );
-        (outcome, source.get(), hits)
+        (outcome, progress.source.get(), hits)
     }
 
     #[test]
     fn reconciles_names_hidden_rules_and_fresh_metadata_before_replay() -> std::io::Result<()> {
+        let _test = SNAPSHOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let fixture = tempfile::tempdir()?;
         let root = fixture.path();
-        if FsKind::new(&root.metadata()?) != FsKind::Local {
+        if eligible_root(root, &|| true).is_none() {
             return Ok(());
         }
         let directory = root.join("first");
@@ -335,6 +427,9 @@ mod tests {
     fn inaccessible_directory_cannot_supply_cached_filenames() -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
+        let _test = SNAPSHOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let fixture = tempfile::tempdir()?;
         let root = fixture.path();
         let private = root.join("restricted");
@@ -359,20 +454,70 @@ mod tests {
 
     #[test]
     fn cancels_before_using_a_snapshot_or_publishing_names() -> std::io::Result<()> {
+        let _test = SNAPSHOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let fixture = tempfile::tempdir()?;
         let root = fixture.path();
         fs::write(root.join("needle.txt"), "")?;
         let _ = query(root, "needle");
-        let source = Cell::new(SearchSource::Direct);
+        let progress = SearchProgress::default();
         let outcome = search(
             root,
             &SearchMatcher::new("needle"),
             &|| false,
             &mut |_, _| panic!("a canceled run must not publish a result"),
-            &source,
+            &progress,
         );
         assert_eq!(outcome, SearchOutcome::Stopped);
         SNAPSHOTS.lock().unwrap().remove(root);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsafe_mounts_and_symlink_ancestors() -> std::io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let alias = fixture.path().join("alias");
+        symlink("/proc/self", &alias)?;
+        assert!(eligible_root(Path::new("/proc/self/fd"), &|| true).is_none());
+        assert!(eligible_root(&alias.join("fd"), &|| true).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_root_replaced_by_an_alias_discards_its_cache_and_searches_directly() -> std::io::Result<()>
+    {
+        use std::os::unix::fs::symlink;
+
+        let _test = SNAPSHOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("root");
+        let target = fixture.path().join("target");
+        fs::create_dir(&root)?;
+        if eligible_root(&root, &|| true).is_none() {
+            return Ok(());
+        }
+        fs::create_dir(&target)?;
+        fs::write(root.join("needle-old"), "")?;
+        fs::write(target.join("needle-direct"), "")?;
+        let (_, source, _) = query(&root, "needle");
+        assert_eq!(source, SearchSource::DirectIndexRebuild);
+        assert!(SNAPSHOTS.lock().unwrap().contains_key(&root));
+
+        fs::rename(&root, fixture.path().join("old-root"))?;
+        symlink(&target, &root)?;
+        let (outcome, source, hits) = query(&root, "needle");
+        assert_eq!(outcome, SearchOutcome::Complete);
+        assert_eq!(source, SearchSource::IndexDegraded);
+        assert_eq!(
+            hits.into_keys().collect::<Vec<_>>(),
+            [PathBuf::from("needle-direct")]
+        );
+        assert!(!SNAPSHOTS.lock().unwrap().contains_key(&root));
         Ok(())
     }
 }

@@ -59,7 +59,7 @@ use crate::large_image::{
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
-use crate::operation::{Controller, ControllerState, OperationError};
+use crate::operation::{Controller, ControllerState, OperationError, SourceGuard};
 pub use crate::scan::{
     SearchFilter, SearchKind, SearchModified, SearchPhase, SearchSource, SearchTraversal,
 };
@@ -425,6 +425,7 @@ pub enum Message {
     Scroll(Viewport),
     ScrollTab(f32),
     ScrollToFocused,
+    RestoreScrollAnchor,
     SearchResults(Arc<SearchUpdate>),
     SearchRow(Arc<SearchRowKey>, SearchRowInteraction),
     SearchSubmit,
@@ -617,6 +618,7 @@ pub(crate) struct SearchStatus {
     pub phase: SearchPhase,
     pub source: SearchSource,
     pub matched: usize,
+    pub excluded_mounts: usize,
     pub shown: usize,
     pub has_more: bool,
     pub order: SearchOrder,
@@ -673,6 +675,7 @@ struct SearchState {
     phase: SearchPhase,
     source: SearchSource,
     matched: usize,
+    excluded_mounts: usize,
     has_more: bool,
     page: usize,
     rows: Vec<RankKey>,
@@ -694,6 +697,7 @@ impl SearchState {
             phase,
             source: SearchSource::Direct,
             matched: 0,
+            excluded_mounts: 0,
             has_more: false,
             page: 1,
             rows: Vec::new(),
@@ -732,6 +736,12 @@ struct PlacedItems {
     layout: ItemLayout,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ScrollAnchor {
+    item: SourceGuard,
+    offset_in_row: f32,
+}
+
 pub struct Tab {
     //TODO: make more items private
     pub location: Location,
@@ -739,6 +749,7 @@ pub struct Tab {
     pub location_title: String,
     pub(crate) storage_scans: StorageRequests,
     pub(crate) storage_error: Option<std::io::ErrorKind>,
+    pub(crate) directory_identity: Option<crate::storage::DirectoryIdentity>,
     storage_navigation: StorageRequests,
     storage_metadata: StorageRequests,
     pending_metadata: BTreeSet<PathBuf>,
@@ -746,6 +757,7 @@ pub struct Tab {
     pub location_context_menu_index: Option<usize>,
     pub mode: Mode,
     pub scroll_opt: Option<AbsoluteOffset>,
+    pending_scroll_anchor: Option<ScrollAnchor>,
     pub size_opt: Cell<Option<Size>>,
     pub content_height_opt: Cell<Option<f32>>,
     pub viewport_opt: Option<Rectangle>,
@@ -900,12 +912,14 @@ impl Tab {
             location_title,
             storage_scans: StorageRequests::default(),
             storage_error: None,
+            directory_identity: None,
             storage_navigation: StorageRequests::default(),
             storage_metadata: StorageRequests::default(),
             pending_metadata: BTreeSet::new(),
             location_context_menu_index: None,
             mode: Mode::App,
             scroll_opt: None,
+            pending_scroll_anchor: None,
             size_opt: Cell::new(None),
             content_height_opt: Cell::new(None),
             viewport_opt: None,
@@ -1563,6 +1577,9 @@ impl Tab {
         self.pending_metadata.clear();
         self.storage_error = None;
         let location_normalized = location.normalize_uri();
+        if location_normalized.path_opt() != self.location.path_opt() {
+            self.directory_identity = None;
+        }
         if location_normalized != self.location {
             self.folder_filter = None;
         }
@@ -1577,6 +1594,7 @@ impl Tab {
         self.invalidate_listing_order();
         //TODO: remember scroll by location?
         self.scroll_opt = None;
+        self.pending_scroll_anchor = None;
         self.select_focus = None;
         let order = self
             .search
@@ -1694,11 +1712,22 @@ impl Tab {
         })
     }
 
+    pub(crate) fn has_unavailable_path_search(&self) -> bool {
+        self.search.as_ref().is_some_and(|search| {
+            matches!(search.run.location, SearchLocation::Path(_))
+                && matches!(
+                    search.phase,
+                    SearchPhase::Unavailable | SearchPhase::Inaccessible
+                )
+        })
+    }
+
     pub(crate) fn search_status(&self) -> Option<SearchStatus> {
         self.search.as_ref().map(|search| SearchStatus {
             phase: search.phase,
             source: search.source,
             matched: search.matched,
+            excluded_mounts: search.excluded_mounts,
             shown: search.rows.len(),
             has_more: search.has_more,
             order: search.run.order,
@@ -1845,10 +1874,14 @@ impl Tab {
             SearchPhase::Inaccessible => fl!("search-inaccessible"),
             SearchPhase::Unavailable => fl!("search-unavailable"),
         };
+        let mount_exclusions = (status.excluded_mounts > 0)
+            .then(|| fl!("search-excluded-mounts", count = status.excluded_mounts));
         #[cfg(feature = "a11y")]
         let status_text = {
             let announcement = if status.phase == SearchPhase::Scanning {
                 fl!("search-running-announcement")
+            } else if let Some(exclusions) = &mount_exclusions {
+                format!("{message} {exclusions}")
             } else {
                 message.clone()
             };
@@ -1879,7 +1912,10 @@ impl Tab {
         }
         if matches!(
             status.phase,
-            SearchPhase::Stopped | SearchPhase::Inaccessible | SearchPhase::Unavailable
+            SearchPhase::Partial
+                | SearchPhase::Stopped
+                | SearchPhase::Inaccessible
+                | SearchPhase::Unavailable
         ) {
             status_row = status_row
                 .push(widget::button::text(fl!("try-again")).on_press(Message::SearchSubmit));
@@ -1924,6 +1960,9 @@ impl Tab {
         }
         if let Some(provenance) = provenance {
             column = column.push(widget::text::caption(provenance));
+        }
+        if let Some(exclusions) = mount_exclusions {
+            column = column.push(widget::text::caption(exclusions));
         }
         Some(
             widget::container(column.push(controls).push(status_row))
@@ -1979,6 +2018,7 @@ impl Tab {
                 }
             }
             search.run.dialog_filter = self.dialog_item_filter.clone();
+            search.run.directory_identity = self.directory_identity.clone();
             search.run.cursor = cursor;
             search.run.immediate = immediate;
             search.page = page;
@@ -2013,6 +2053,10 @@ impl Tab {
         };
         if !search.accepts(update) {
             return;
+        }
+        if let Some(identity) = &update.directory_identity {
+            self.directory_identity = Some(identity.clone());
+            search.run.directory_identity = Some(identity.clone());
         }
 
         let old_items = self.items_opt.take().unwrap_or_default();
@@ -2054,6 +2098,7 @@ impl Tab {
         search.phase = update.phase;
         search.source = update.source;
         search.matched = update.matched;
+        search.excluded_mounts = update.excluded_mounts;
         search.has_more = update.has_more;
         log::trace!(
             "search apply generation={} phase={:?} source={:?} matched={} visible={} first_tier={:?} elapsed={:?}",
@@ -3138,7 +3183,11 @@ impl Tab {
                 self.viewport_opt = Some(viewport);
             }
             Message::Scroll(viewport) => {
-                self.scroll_opt = Some(viewport.absolute_offset());
+                let offset = viewport.absolute_offset();
+                if offset.y > 0.0 {
+                    self.pending_scroll_anchor = None;
+                }
+                self.scroll_opt = Some(offset);
             }
             Message::ScrollTab(scroll_speed) => {
                 commands.push(Command::Iced(
@@ -3154,6 +3203,23 @@ impl Tab {
             }
             Message::ScrollToFocused => {
                 if let Some(offset) = self.select_focus_scroll() {
+                    commands.push(Command::Iced(
+                        scrollable::scroll_to(
+                            self.scrollable_id.clone(),
+                            AbsoluteOffset {
+                                x: Some(offset.x),
+                                y: Some(offset.y),
+                            },
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            Message::RestoreScrollAnchor => {
+                if let Some(anchor) = self.pending_scroll_anchor.take()
+                    && let Some(offset) = self.scroll_anchor_offset(&anchor)
+                {
+                    self.scroll_opt = Some(offset);
                     commands.push(Command::Iced(
                         scrollable::scroll_to(
                             self.scrollable_id.clone(),
@@ -3792,6 +3858,64 @@ impl Tab {
             order.len(),
             started.elapsed().as_micros()
         );
+    }
+
+    pub(crate) fn capture_scroll_anchor(&self) -> Option<ScrollAnchor> {
+        let scroll = self.scroll_opt?.y;
+        if scroll <= 0.0 {
+            return None;
+        }
+        let placed = self.placed_items.borrow();
+        let placed = placed.as_ref()?;
+        let items = self.items_opt.as_ref()?;
+        let first = placed.order.partition_point(|&index| {
+            items[index]
+                .state
+                .rect_opt
+                .get()
+                .is_some_and(|rect| rect.y + rect.height <= scroll)
+        });
+        let item = items.get(*placed.order.get(first)?)?;
+        let rect = item.state.rect_opt.get()?;
+        let path = item.path_opt()?.clone();
+        let metadata = item.metadata.path_entry_metadata()?;
+        #[cfg(not(unix))]
+        metadata.created().ok()?;
+        Some(ScrollAnchor {
+            item: SourceGuard::new(path, metadata),
+            offset_in_row: scroll - rect.y,
+        })
+    }
+
+    pub(crate) fn restore_scroll_anchor(&mut self, anchor: Option<ScrollAnchor>) {
+        self.pending_scroll_anchor = anchor;
+    }
+
+    fn scroll_anchor_offset(&self, anchor: &ScrollAnchor) -> Option<AbsoluteOffset> {
+        let placed = self.placed_items.borrow();
+        let placed = placed.as_ref()?;
+        let items = self.items_opt.as_ref()?;
+        let item = placed
+            .order
+            .iter()
+            .map(|&index| &items[index])
+            .find(|item| {
+                item.path_opt()
+                    .is_some_and(|path| path == anchor.item.path())
+                    && item
+                        .metadata
+                        .path_entry_metadata()
+                        .is_some_and(|metadata| anchor.item.matches_metadata(metadata))
+            })?;
+        let rect = item.state.rect_opt.get()?;
+        let viewport = self.item_view_size_opt.get()?.height;
+        let content = placed
+            .layout
+            .content_height(placed.layout.rows(placed.order.len()));
+        Some(AbsoluteOffset {
+            x: 0.0,
+            y: (rect.y + anchor.offset_in_row).clamp(0.0, (content - viewport).max(0.0)),
+        })
     }
 
     pub(crate) fn viewport_item_indices(&self) -> Vec<usize> {
@@ -5345,6 +5469,13 @@ impl Tab {
             item_view,
             Id::new(format!("tab-{}-drag-source", self.widget_namespace)),
         );
+        let item_view = if matches!(self.location, Location::Search(..)) {
+            // File drag MIME data carries paths alone. Search results need a
+            // source identity check before they can be moved or trashed.
+            item_view.action(DndAction::Copy)
+        } else {
+            item_view
+        };
 
         let item_view = match drag_list {
             Some(drag_list) if self.selected_clicked => {
@@ -5397,6 +5528,20 @@ impl Tab {
             .into()
         } else {
             mouse_area.into()
+        };
+        let restore_anchor = self.pending_scroll_anchor.is_some()
+            && self.items_opt.is_some()
+            && self.search.as_ref().is_none_or(|search| {
+                !matches!(search.phase, SearchPhase::Idle | SearchPhase::Scanning)
+            });
+        let items_sensor = cosmic::iced::widget::sensor(items_area).key(restore_anchor);
+        let items_area: Element<'_, Message> = if restore_anchor {
+            // Wait for the new widget to be laid out so geometry and scroll state agree.
+            items_sensor
+                .on_show(|_| Message::RestoreScrollAnchor)
+                .into()
+        } else {
+            items_sensor.into()
         };
 
         // Wrap the scrollable, not its content, so the popup anchors in window coordinates
@@ -6382,6 +6527,68 @@ mod tests {
     }
 
     #[test]
+    fn scroll_anchor_follows_a_surviving_item_and_rejects_a_replacement() -> io::Result<()> {
+        use super::{AbsoluteOffset, ItemLayout, Size};
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("folder");
+        fs::create_dir(&root)?;
+        for index in 0..20 {
+            fs::write(root.join(format!("file-{index:02}")), "")?;
+        }
+        let make_tab = |row_height| {
+            let mut tab = Tab::new(
+                Location::Path(root.clone()),
+                TabConfig::default(),
+                ThumbCfg::default(),
+                None,
+                widget::Id::unique(),
+                None,
+            );
+            tab.set_items(scan_path(&root, IconSizes::default()));
+            let order = tab.visible_indices().unwrap();
+            tab.item_view_size_opt.set(Some(Size::new(120.0, 80.0)));
+            tab.place_items(
+                ItemLayout::List {
+                    inset: 0.0,
+                    width: 120.0,
+                    height: row_height,
+                },
+                &order,
+                tab.items_opt().unwrap(),
+            );
+            tab
+        };
+        let mut tab = make_tab(20.0);
+        tab.scroll_opt = Some(AbsoluteOffset { x: 0.0, y: 108.0 });
+        let anchor = tab.capture_scroll_anchor().unwrap();
+        assert_eq!(anchor.item.path(), root.join("file-05"));
+
+        fs::write(root.join("aa-insert-a"), "")?;
+        fs::write(root.join("aa-insert-b"), "")?;
+        let mut reopened = make_tab(24.0);
+        reopened.restore_scroll_anchor(Some(anchor.clone()));
+        let commands = reopened.update(Message::RestoreScrollAnchor, Modifiers::empty());
+        assert_eq!(reopened.scroll_opt.unwrap().y, 7.0 * 25.0 + 3.0);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, super::Command::Iced(_)))
+        );
+        assert!(reopened.selected_locations().is_empty());
+
+        fs::rename(anchor.item.path(), fixture.path().join("old-file"))?;
+        fs::write(anchor.item.path(), "replacement")?;
+        let mut reopened = make_tab(24.0);
+        assert!(reopened.scroll_anchor_offset(&anchor).is_none());
+        reopened.restore_scroll_anchor(Some(anchor));
+        reopened.update(Message::RestoreScrollAnchor, Modifiers::empty());
+        assert_eq!(reopened.scroll_opt.unwrap().y, 0.0);
+        assert!(reopened.selected_locations().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn folder_filter_is_local_scoped_and_visible_selection_remains_safe() -> io::Result<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().to_path_buf();
@@ -6608,7 +6815,9 @@ mod tests {
                 source: SearchSource::Direct,
                 rows: Vec::new(),
                 matched: 15,
+                excluded_mounts: 0,
                 has_more: false,
+                directory_identity: None,
             }))
         };
 
@@ -6632,6 +6841,64 @@ mod tests {
         assert_eq!(status.phase, SearchPhase::Complete);
         assert_eq!(status.matched, 15);
         Ok(())
+    }
+
+    #[test]
+    fn only_unavailable_path_searches_block_location_actions() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::location::SearchLocation;
+        use crate::scan::{SearchPhase, SearchSource, SearchUpdate};
+
+        let scope = SearchLocation::Path(PathBuf::from("/search-root"));
+        let location = Location::Search(scope, "name".into(), false, Instant::now());
+        let mut tab = Tab::new(
+            location,
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+
+        for (phase, blocked) in [
+            (SearchPhase::Unavailable, true),
+            (SearchPhase::Inaccessible, true),
+            (SearchPhase::Partial, false),
+            (SearchPhase::Stopped, false),
+        ] {
+            tab.update(Message::SearchSubmit, Modifiers::empty());
+            assert_eq!(tab.search_status().unwrap().phase, SearchPhase::Scanning);
+            let generation = tab.search.as_ref().unwrap().run.generation;
+            tab.update(
+                Message::SearchResults(Arc::new(SearchUpdate {
+                    generation,
+                    phase,
+                    source: SearchSource::Direct,
+                    rows: Vec::new(),
+                    matched: 0,
+                    excluded_mounts: 0,
+                    has_more: false,
+                    directory_identity: None,
+                })),
+                Modifiers::empty(),
+            );
+            assert_eq!(tab.search_status().unwrap().phase, phase);
+            assert_eq!(tab.has_unavailable_path_search(), blocked);
+        }
+
+        tab.change_location(&Location::Path(PathBuf::from("/another-root")), None);
+        assert!(!tab.has_unavailable_path_search());
+        let recents = Location::Search(
+            SearchLocation::Recents,
+            "name".into(),
+            false,
+            Instant::now(),
+        );
+        tab.change_location(&recents, None);
+        tab.search.as_mut().unwrap().phase = SearchPhase::Unavailable;
+        assert!(!tab.has_unavailable_path_search());
     }
 
     // Boilerplate for tab tests. Checks if simulated clicks selected items.

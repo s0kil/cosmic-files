@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::IconSizes;
 use crate::item::{self, FsKind, Item};
@@ -10,12 +10,19 @@ use crate::trash::item_from_trash_child;
 
 // parse .hidden file and return files path
 pub fn parse_hidden_file(path: &PathBuf) -> Box<[String]> {
+    parse_hidden_file_while(path, || true)
+}
+
+pub(super) fn parse_hidden_file_while(path: &Path, running: impl Fn() -> bool) -> Box<[String]> {
+    if !running() {
+        return Default::default();
+    }
     let Ok(file) = File::open(path) else {
         return Default::default();
     };
 
-    BufReader::new(file)
-        .lines()
+    let mut lines = BufReader::new(file).lines();
+    std::iter::from_fn(|| if running() { lines.next() } else { None })
         .map_while(Result::ok)
         .filter_map(|line| {
             let line = line.trim();
@@ -98,17 +105,18 @@ pub(crate) fn scan_path_checked(tab_path: &PathBuf, sizes: IconSizes) -> io::Res
 
                         let path = entry.path();
 
-                        let name = entry
-                            .file_name()
-                            .into_string()
-                            .inspect_err(|name_os| {
+                        let name = match entry.file_name().into_string() {
+                            Ok(name) => name,
+                            Err(name) if !trash => name.to_string_lossy().into_owned(),
+                            Err(name) => {
                                 log::warn!(
                                     "failed to parse entry at {}: {:?} is not valid UTF-8",
                                     path.display(),
-                                    name_os
-                                )
-                            })
-                            .ok()?;
+                                    name
+                                );
+                                return None;
+                            }
+                        };
 
                         if name == ".hidden" && path.is_file() {
                             hidden_files = parse_hidden_file(&path);
@@ -160,9 +168,15 @@ pub(crate) fn scan_path_checked(tab_path: &PathBuf, sizes: IconSizes) -> io::Res
         (false, true) => Ordering::Greater,
         _ => LANGUAGE_SORTER.compare(&a.display_name, &b.display_name),
     });
-    for item in &mut items {
-        if hidden_files.contains(&item.name) {
-            item.hidden = true;
+    if !hidden_files.is_empty() {
+        for item in &mut items {
+            let name = match item.path_opt().and_then(|path| path.file_name()) {
+                Some(name) => name.to_str(),
+                None => Some(item.name.as_str()),
+            };
+            if name.is_some_and(|name| hidden_files.iter().any(|hidden| hidden == name)) {
+                item.hidden = true;
+            }
         }
     }
     Ok(items)

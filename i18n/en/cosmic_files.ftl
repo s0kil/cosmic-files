@@ -27,6 +27,11 @@ search-by-name-in = Filename search in { $location }
 search-folder-and-subfolders = Folder and subfolders
 search-current-folder-only = Current folder only
 search-traversal-limit = Search stays on this filesystem and skips folder symlinks.
+search-excluded-mounts =
+    { $count ->
+        [one] Skipped one nested mount.
+       *[other] Skipped { $count } nested mounts.
+    }
 search-relevance = Relevance
 search-name-order = Name (A–Z)
 search-modified-order = Modified (newest first)
@@ -179,6 +184,7 @@ replace = Replace
 replace-title = "{$filename}" already exists in this location
 replace-warning = Do you want to replace it with the one you are saving? Replacing it will overwrite its content.
 replace-warning-operation = Do you want to replace it? Replacing it will overwrite its content.
+replace-warning-same-operation = This operation already placed an item here. Choose Skip or Keep Both to preserve it.
 original-file = Original file
 replace-with = Replace with
 apply-to-all = Apply to all

@@ -3,7 +3,7 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SourceGuard {
     path: PathBuf,
     file_type: [bool; 3],
@@ -62,10 +62,14 @@ impl SourceGuard {
         &self.path
     }
 
+    pub(crate) fn matches_metadata(&self, metadata: &Metadata) -> bool {
+        self == &Self::new(self.path.clone(), metadata)
+    }
+
     pub(crate) fn verify(&self) -> Result<(), String> {
         let metadata = fs::symlink_metadata(&self.path)
             .map_err(|error| format!("{}: {}", self.path.display(), error))?;
-        if self == &Self::new(self.path.clone(), &metadata) {
+        if self.matches_metadata(&metadata) {
             Ok(())
         } else {
             Err(format!(

@@ -11,9 +11,8 @@ use compio::driver::ToSharedFd;
 use compio::driver::op::AsyncifyFd;
 use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
-use futures::{FutureExt, StreamExt};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::future::Future;
@@ -25,7 +24,7 @@ use std::time::{Instant, SystemTime};
 use walkdir::WalkDir;
 
 #[cfg(feature = "gvfs")]
-use gio::prelude::FileExtManual;
+use gio::prelude::{CancellableExt, FileExtManual};
 
 #[derive(thiserror::Error, Debug)]
 pub enum GioCopyError {
@@ -112,6 +111,9 @@ pub struct Context {
     on_progress: Box<dyn OnProgress>,
     on_replace: Pin<Box<dyn OnReplace>>,
     pub(crate) op_sel: OperationSelection,
+    protected_outputs: HashSet<PathBuf>,
+    protected_entries: HashSet<SourceGuard>,
+    protected_directories: HashSet<SourceGuard>,
     replace_result_opt: Option<ReplaceResult>,
     remaining_conflicts: usize,
 }
@@ -120,11 +122,12 @@ pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
 impl<F> OnProgress for F where F: Fn(&Op, &Progress) + 'static {}
 
 pub trait OnReplace:
-    for<'a> Fn(&'a Op, usize) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>> + 'static
+    for<'a> Fn(&'a Op, usize, bool) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>> + 'static
 {
 }
 impl<F> OnReplace for F where
-    F: for<'a> Fn(&'a Op, usize) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>> + 'static
+    F: for<'a> Fn(&'a Op, usize, bool) -> Pin<Box<dyn Future<Output = ReplaceResult> + 'a>>
+        + 'static
 {
 }
 
@@ -135,8 +138,13 @@ impl Context {
             buf: vec![0u8; 128 * 1024],
             controller,
             on_progress: Box::new(|_op, _progress| {}),
-            on_replace: Box::pin(|_op, _count| Box::pin(async { ReplaceResult::Cancel })),
+            on_replace: Box::pin(|_op, _count, _can_replace| {
+                Box::pin(async { ReplaceResult::Cancel })
+            }),
             op_sel: OperationSelection::default(),
+            protected_outputs: HashSet::new(),
+            protected_entries: HashSet::new(),
+            protected_directories: HashSet::new(),
             replace_result_opt: None,
             remaining_conflicts: 0,
         }
@@ -256,9 +264,6 @@ impl Context {
                 {
                     cleanup_ops.push(cleanup_op);
                 }
-                if let Some(parent) = op.to.parent() {
-                    dirty_dirs.insert(parent.to_path_buf());
-                }
                 ops.push(op);
             }
 
@@ -283,7 +288,6 @@ impl Context {
 
         let total_ops = ops.len();
         let mut retained_directories = HashSet::new();
-        let mut root_targets = HashMap::new();
         for (current_ops, mut op) in ops.into_iter().enumerate() {
             self.controller
                 .check()
@@ -313,16 +317,21 @@ impl Context {
             let result = op.run(self, progress).await.map_err(|error| {
                 match error.downcast::<OperationError>() {
                     Ok(operation_error) => *operation_error,
-                    Err(error) => OperationError::from_err(
-                        format!(
-                            "failed to {:?} {} to {}: {}",
-                            op.kind,
-                            op.from.display(),
-                            op.to.display(),
-                            error
-                        ),
-                        &self.controller,
-                    ),
+                    Err(error) => {
+                        if let Some(GioCopyError::Controller(error)) = error.downcast_ref() {
+                            return error.clone();
+                        }
+                        OperationError::from_err(
+                            format!(
+                                "failed to {:?} {} to {}: {}",
+                                op.kind,
+                                op.from.display(),
+                                op.to.display(),
+                                error
+                            ),
+                            &self.controller,
+                        )
+                    }
                 }
             })?;
             let OpResult {
@@ -332,26 +341,41 @@ impl Context {
                 retained_directories.extend(op.from.ancestors().skip(1).map(Path::to_path_buf));
             }
 
-            if let Some(file) = sync_file {
-                dirty_fds.push((file, op.to.clone()));
-                if dirty_fds.len() >= SYNC_BATCH {
-                    self.flush(std::mem::take(&mut dirty_fds)).await?;
+            match flow {
+                OpFlow::Continue => {
+                    if op.is_cleanup {
+                        if let Some(entries) = &op.skipped.move_entries
+                            && let Some(destination) = entries.destination.borrow().as_ref()
+                        {
+                            self.op_sel
+                                .moved
+                                .push((op.from, destination.identity.path().to_path_buf()));
+                        }
+                    } else {
+                        if let Some(parent) = op.to.parent() {
+                            dirty_dirs.insert(parent.to_path_buf());
+                        }
+                        if !matches!(op.kind, OpKind::Mkdir) {
+                            self.protect_output(op.to.clone());
+                        }
+                        if root_paths.contains(&op.from) {
+                            self.op_sel.selected.push(op.to.clone());
+                        }
+                    }
+                }
+                OpFlow::Skip => {}
+                OpFlow::Cancelled => {
+                    self.sync(&mut dirty_fds, &mut dirty_dirs).await?;
+                    self.controller.cancel();
+                    return Ok(OpFlow::Cancelled);
                 }
             }
 
-            match flow {
-                OpFlow::Continue if root_paths.contains(&op.from) => {
-                    if op.is_cleanup {
-                        if let Some(to) = root_targets.remove(&op.from) {
-                            self.op_sel.moved.push((op.from, to));
-                        }
-                    } else {
-                        self.op_sel.selected.push(op.to.clone());
-                        root_targets.insert(op.from, op.to);
-                    }
+            if let Some(file) = sync_file {
+                dirty_fds.push((file, op.to));
+                if dirty_fds.len() >= SYNC_BATCH {
+                    self.flush(std::mem::take(&mut dirty_fds)).await?;
                 }
-                OpFlow::Continue | OpFlow::Skip => {}
-                OpFlow::Cancelled => return Ok(OpFlow::Cancelled),
             }
         }
 
@@ -407,23 +431,62 @@ impl Context {
         self
     }
 
-    async fn replace(&mut self, op: &Op) -> Result<ControlFlow<OpResult, PathBuf>, Box<dyn Error>> {
+    pub(crate) fn protect_output(&mut self, path: PathBuf) {
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            let identity = SourceGuard::new(PathBuf::new(), &metadata);
+            if identity.is_directory() {
+                self.protected_directories.insert(identity);
+            } else {
+                self.protected_entries.insert(identity);
+            }
+        }
+        self.protected_outputs.insert(path);
+    }
+
+    async fn replace(
+        &mut self,
+        op: &Op,
+        existing: &SourceGuard,
+    ) -> Result<ControlFlow<OpResult, PathBuf>, Box<dyn Error>> {
+        // A fast rename publishes an entire tree. Its children are protected
+        // along with destinations already written by the recursive transfer.
+        // Compare entry identities as well as names for case-folded locations.
+        let can_replace = !op
+            .to
+            .ancestors()
+            .any(|path| self.protected_outputs.contains(path))
+            && !self.protected_entries.contains(&existing.at(Path::new("")))
+            && (self.protected_directories.is_empty()
+                || !op.to.ancestors().skip(1).any(|path| {
+                    fs::metadata(path).is_ok_and(|metadata| {
+                        self.protected_directories
+                            .contains(&SourceGuard::new(PathBuf::new(), &metadata))
+                    })
+                }));
         let replace_result = match self.replace_result_opt {
-            Some(result) => result,
-            None => (self.on_replace)(op, self.remaining_conflicts).await,
+            Some(result) if can_replace || matches!(result, ReplaceResult::Skip(_)) => result,
+            _ => (self.on_replace)(op, self.remaining_conflicts, can_replace).await,
         };
 
         match replace_result {
+            ReplaceResult::Replace(_) if !can_replace => {
+                op.skipped.normal.set(true);
+                Ok(ControlFlow::Break(OpResult::skip()))
+            }
             ReplaceResult::Replace(apply_to_all) => {
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
                 }
                 Ok(ControlFlow::Continue(op.to.clone()))
             }
-            ReplaceResult::KeepBoth => match op.to.parent() {
-                Some(to_parent) => Ok(ControlFlow::Continue(copy_unique_path(&op.from, to_parent))),
-                None => Err(format!("failed to get parent of {}", op.to.display()).into()),
-            },
+            ReplaceResult::KeepBoth => {
+                let parent = op.to.parent().ok_or("destination has no parent")?;
+                let destination = copy_unique_path(&op.from, parent);
+                if destination == op.to {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+                }
+                Ok(ControlFlow::Continue(destination))
+            }
             ReplaceResult::Skip(apply_to_all) => {
                 if apply_to_all {
                     self.replace_result_opt = Some(replace_result);
@@ -712,7 +775,7 @@ impl Op {
                 return Err(format!("destination is a directory: {}", self.to.display()).into());
             }
             let expected = SourceGuard::new(self.to.clone(), &metadata);
-            match ctx.replace(self).await? {
+            match ctx.replace(self, &expected).await? {
                 ControlFlow::Continue(destination) if destination == self.to => {
                     // The old file remains in place until its replacement is complete.
                     let parent = self.to.parent().ok_or("destination has no parent")?;
@@ -1045,102 +1108,67 @@ impl Op {
     ) -> Result<(), GioCopyError> {
         let from = gio::File::for_path(&self.from);
         let to = gio::File::for_path(output);
-        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let (pause_tx, mut pause_rx) = tokio::sync::watch::channel(false);
-
-        let task = compio::runtime::spawn_blocking(move || {
+        let (progress_tx, mut progress_rx) = tokio::sync::watch::channel((0, 0));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let cancellable = gio::Cancellable::new();
+        let provider_cancellable = cancellable.clone();
+        let _task = compio::runtime::spawn_blocking(move || {
             let glib_context = glib::MainContext::new();
             let glib_loop = glib::MainLoop::new(Some(&glib_context), false);
             glib_context.with_thread_default(move || {
-                let glib_loop2 = glib_loop.clone();
-                glib::MainContext::ref_thread_default().spawn_local(async move {
-                    // Create a future for copying the file with `gio::File`. This also creates a progress stream.
-                    let (gio_copy_fut, mut progress_stream) = from.copy_future(
-                        &to,
-                        gio::FileCopyFlags::ALL_METADATA,
-                        glib::Priority::LOW,
-                    );
-
-                    let mut copy_fut = gio_copy_fut
-                        .map(|result| result.map_err(GioCopyError::GLib))
-                        .fuse();
-
-                    let progress_fut = std::pin::pin!(async {
-                        while let Some((current_bytes, _)) = progress_stream.next().await {
-                            _ = progress_tx.send(current_bytes);
-                        }
-
-                        drop(progress_tx);
-                        futures::future::pending::<()>().await;
-                    });
-
-                    let mut progress_fut = progress_fut.fuse();
-                    let mut pause_rx2 = pause_rx.clone();
-
-                    loop {
-                        let until_paused = std::pin::pin!(pause_rx.wait_for(|paused| *paused));
-                        futures::select! {
-                            _ = &mut progress_fut => {},
-
-                            result = &mut copy_fut => {
-                                _ = tx.send(result.map(|_| ()));
-                                glib_loop2.quit();
-                                return;
-                            }
-
-                            _ = until_paused.fuse() => {
-                                _ = pause_rx2.wait_for(|paused| !*paused).await;
-                            }
-                        }
-                    }
-                });
-
+                let completion_loop = glib_loop.clone();
+                from.copy_async(
+                    &to,
+                    gio::FileCopyFlags::ALL_METADATA,
+                    glib::Priority::LOW,
+                    Some(&provider_cancellable),
+                    Some(Box::new(move |copied, total| {
+                        progress_tx.send_replace((copied, total));
+                    })),
+                    move |result| {
+                        let _ = tx.send(result);
+                        completion_loop.quit();
+                    },
+                );
                 glib_loop.run();
             })
         });
 
         let mut last_progress_update = Instant::now();
-        let mut task = task.fuse();
-        let mut rx = rx.fuse();
-
-        loop {
-            let until_paused = std::pin::pin!(ctx.controller.until_paused());
-            futures::select! {
-                value = progress_rx.recv().fuse() => {
-                    if let Some(current_bytes) = value {
-                        progress.current_bytes = current_bytes as u64;
-                        let current = Instant::now();
-                        if current.duration_since(last_progress_update).as_millis() > 49 {
-                            last_progress_update = current;
-                            (ctx.on_progress)(self, &progress);
-                            // Also check if the progress was cancelled.
-                            if let Err(state) = ctx.controller.check().await {
-                                tracing::warn!(
-                                    "operation to copy from {:?} to {:?} cancelled",
-                                    self.from,
-                                    self.to
-                                );
-                                return Err::<(), GioCopyError>(GioCopyError::Controller(
-                                    OperationError::from_state(state, &ctx.controller),
-                                ));
-                            }
-                        }
+        let result = loop {
+            tokio::select! {
+                result = &mut rx => break result,
+                Ok(()) = progress_rx.changed() => {
+                    let (copied, total) = *progress_rx.borrow_and_update();
+                    progress.current_bytes = copied as u64;
+                    progress.total_bytes = u64::try_from(total).ok();
+                    let now = Instant::now();
+                    if now.duration_since(last_progress_update).as_millis() > 49 {
+                        last_progress_update = now;
+                        (ctx.on_progress)(self, &progress);
                     }
                 }
-
-                result = rx => return result.unwrap(),
-
-                _ = task => (),
-
-                _ = until_paused.fuse() => {
-                    // Pauses an active copy while the controller state is paused.
-                    _ = pause_tx.send(true);
-                    ctx.controller.until_unpaused().await;
-                    _ = pause_tx.send(false);
+                _ = ctx.controller.until_not_running() => {
+                    if let Err(state) = ctx.controller.check().await {
+                        // Wait for the provider to stop touching the staged output before cleanup.
+                        cancellable.cancel();
+                        let _ = rx.await;
+                        return Err(GioCopyError::Controller(OperationError::from_state(
+                            state,
+                            &ctx.controller,
+                        )));
+                    }
                 }
             }
-        }
+        };
+        ctx.controller.check().await.map_err(|state| {
+            GioCopyError::Controller(OperationError::from_state(state, &ctx.controller))
+        })?;
+        result
+            .map_err(|error| {
+                GioCopyError::Controller(OperationError::from_err(error, &ctx.controller))
+            })?
+            .map_err(GioCopyError::GLib)
     }
 }
 
@@ -1169,6 +1197,62 @@ mod tests {
             current_bytes: 0,
             total_bytes: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[compio::test]
+    async fn a_different_spelling_for_a_protected_entry_cannot_replace_it()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("source");
+        let protected = fixture.path().join("Report");
+        let alias = fixture.path().join("report");
+        fs::write(&source, b"later input")?;
+        fs::write(&protected, b"first output")?;
+        // Supply a second name for the same identity on case-sensitive test volumes.
+        fs::hard_link(&protected, &alias)?;
+
+        let mut context = Context::new(Controller::default()).on_replace(|_, _, can_replace| {
+            assert!(!can_replace);
+            Box::pin(async { ReplaceResult::Replace(true) })
+        });
+        context.protect_output(protected.clone());
+        context
+            .recursive_copy_or_move([(source.clone(), alias.clone())], Method::Copy)
+            .await?;
+        assert_eq!(fs::read(source)?, b"later input");
+        assert_eq!(fs::read(protected)?, b"first output");
+        assert_eq!(fs::read(alias)?, b"first output");
+        Ok(())
+    }
+
+    #[cfg(feature = "gvfs")]
+    #[compio::test]
+    async fn a_paused_gio_copy_observes_cancellation_without_progress() -> Result<(), Box<dyn Error>>
+    {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("source");
+        let destination = fixture.path().join("destination");
+        fs::write(&source, b"preserve these bytes")?;
+
+        let controller = Controller::default();
+        let observer = controller.clone();
+        controller.pause();
+        let mut context = Context::new(controller).on_progress(|_, _| {
+            panic!("a paused provider copy should not report progress");
+        });
+        let op = copy_op(source.clone(), destination.clone());
+        let transfer = op.gio_file_copy(&mut context, initial_progress(), &destination);
+        let cancel = async {
+            observer.until_paused().await;
+            observer.cancel();
+        };
+        let (result, ()) = futures::join!(transfer, cancel);
+
+        assert!(matches!(result, Err(GioCopyError::Controller(_))));
+        assert!(observer.is_cancelled());
+        assert_eq!(fs::read(source)?, b"preserve these bytes");
+        Ok(())
     }
 
     #[compio::test]
@@ -1332,7 +1416,7 @@ mod tests {
             };
             let replacement = fixture.path().join("replacement");
             fs::write(&replacement, b"replacement contents")?;
-            let mut context = Context::new(Controller::default()).on_replace(move |_, _| {
+            let mut context = Context::new(Controller::default()).on_replace(move |_, _, _| {
                 let changed = changed.clone();
                 let replacement = replacement.clone();
                 Box::pin(async move {

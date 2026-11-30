@@ -93,3 +93,80 @@
  impl Default for MenuBarStateInner {
      fn default() -> Self {
          Self {
+@@ -640,6 +660,7 @@
+                         }
+                     });
+                 });
++                shell.request_redraw();
+                 shell.capture_event();
+             }
+             Mouse(mouse::Event::ButtonPressed(Left))
+--- a/src/widget/menu/menu_inner.rs
++++ b/src/widget/menu/menu_inner.rs
+@@ -571,6 +571,7 @@
+         }
+
+         state.reset();
++        shell.request_redraw();
+     }
+
+     /// Close the innermost open menu, see [`close_innermost`].
+--- a/src/widget/responsive_menu_bar.rs
++++ b/src/widget/responsive_menu_bar.rs
+@@ -89,6 +89,9 @@
+         use crate::widget::id_container;
+
+         let menu_bar_size = core.menu_bars.get(&id);
++        // The responsive header lives inside a normal window. A Wayland popup
++        // opened on button release can lose its input grab before mapping.
++        let menu_window = iced::window::Id::NONE;
+
+         #[allow(clippy::if_not_else)]
+         if !menu_bar_size.is_some_and(|(limits, size)| {
+@@ -113,8 +116,7 @@
+                     .item_width(self.item_width)
+                     .item_height(self.item_height)
+                     .spacing(self.spacing)
+-                    .on_surface_action(action_message.clone())
+-                    .window_id_maybe(core.main_window_id()),
++                    .window_id(menu_window),
+                     crate::widget::Id::new(format!("menu_bar_expanded_{id}")),
+                 ),
+                 id,
+@@ -148,8 +150,7 @@
+                     .item_height(self.item_height)
+                     .item_width(self.collapsed_item_width)
+                     .spacing(self.spacing)
+-                    .on_surface_action(action_message.clone())
+-                    .window_id_maybe(core.main_window_id()),
++                    .window_id(menu_window),
+                     crate::widget::Id::new(format!("menu_bar_collapsed_{id}")),
+                 ),
+                 id,
+--- a/src/widget/segmented_button/widget.rs
++++ b/src/widget/segmented_button/widget.rs
+@@ -1250,6 +1250,24 @@
+         let my_bounds = layout.bounds();
+         let state = tree.state.downcast_mut::<LocalState>();
+
++        if matches!(
++            event,
++            Event::Keyboard(keyboard::Event::KeyPressed {
++                key: keyboard::Key::Named(keyboard::key::Named::Escape),
++                ..
++            })
++        ) && state.menu_state.inner.with_data_mut(|data| {
++            if !data.open || !data.popup_id.is_empty() {
++                return false;
++            }
++            data.reset();
++            true
++        }) {
++            shell.request_redraw();
++            shell.capture_event();
++            return;
++        }
++
+         #[cfg(feature = "a11y")]
+         if !Self::VERTICAL
+             && matches!(self.style, Style::TabBar)

@@ -134,7 +134,18 @@ def verify(args, work):
                 return menu_label(args.tesseract, frame(capture), label, region)
 
             def await_text(label, region=None, capture=None):
-                return HELPER["wait_for"](lambda: text(label, region, capture), label, timeout=12)
+                try:
+                    return HELPER["wait_for"](lambda: text(label, region, capture), label, timeout=12)
+                except RuntimeError:
+                    frame(f"missing-{re.sub(r'[^a-z0-9]+', '-', label.casefold()).strip('-')}")
+                    raise
+
+            def window_title():
+                if not args.weston:
+                    return desktop.title(window)
+                titles = re.findall(r'xdg_toplevel#\d+\.set_title\("([^"]*)"\)',
+                                    (work / "app.log").read_text(errors="replace"))
+                return titles[-1] if titles else ""
 
             def dismiss_and_check(label, dismiss):
                 dismiss()
@@ -169,16 +180,11 @@ def verify(args, work):
             click(point)
             await_text("Folder-beta", (500, 45, 1160, 80), "folder-tab-created")
             desktop.key("Tab", ("Control_L",))
-            if args.weston:
-                HELPER["wait_for"](
-                    lambda: re.search(r'set_title\("Folder-beta [^"]*COSMIC Files"',
-                                      (work / "app.log").read_text(errors="replace")),
-                    "selected folder opened in its own tab")
-            else:
-                HELPER["wait_for"](lambda: desktop.title(window).startswith("Folder-beta"),
-                                   "selected folder opened in its own tab")
+            HELPER["wait_for"](lambda: window_title().startswith("Folder-beta"),
+                               "selected folder opened in its own tab")
             desktop.key("w", ("Control_L",))
-            await_text("Folder-alpha", (310, 140, 640, 207))
+            HELPER["wait_for"](lambda: window_title().startswith("menu-fixture"),
+                               "original folder restored after closing the new tab")
             click(ALPHA, 3)
             await_text("Open in new tab", (350, 175, 735, 485), "reopened-after-action")
             dismiss_and_check("closed-after-action", lambda: desktop.key("Escape"))
@@ -187,12 +193,15 @@ def verify(args, work):
                 ((70, 110), "Open in new tab", (35, 95, 330, 375)),
                 ((530, 100), "Pin folder", (500, 90, 820, 390)),
             ]:
-                for _ in range(2):
+                for dismissal in ("Escape", "outside click"):
                     click(point, 3)
                     await_text(label, region)
-                    desktop.key("Escape")
+                    if dismissal == "Escape":
+                        desktop.key("Escape")
+                    else:
+                        click(OUTSIDE)
                     HELPER["wait_for"](lambda: text(label, region) is None,
-                                       f"{label} disappeared after Escape")
+                                       f"{label} disappeared after {dismissal}")
 
             click((82, 24))
             await_text("New window", (55, 27, 470, 285), "file-menu-after-context")

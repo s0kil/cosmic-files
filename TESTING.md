@@ -186,12 +186,14 @@ cargo test --locked --lib operation::
 
 ## Command routing and context menus
 
-Run the action unit tests to check each application command's dispatch from a
-context menu, its message and arguments, and its behavior with an explicit
-tab or the active tab. Adding an action requires a routing test.
+Run the action unit tests to check the header and folder context menu routes,
+their arguments, and their tab targets. The sidebar and breadcrumb tests
+verify that their commands carry the selected entity or ancestor. Adding a
+general application action requires a routing test.
 
 ```sh
 cargo test --locked --all-features app::action_tests
+cargo test --locked --all-features breadcrumb_commands_use_the_clicked_ancestor
 ```
 
 The menu replay opens menus repeatedly, dismisses them with Escape or an

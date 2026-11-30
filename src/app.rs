@@ -311,7 +311,8 @@ impl Action {
 
 #[cfg(test)]
 mod action_tests {
-    use super::{Action, ContextPage, Message, Tab, tab};
+    use super::{Action, ContextPage, Message, NavMenuAction, SavedSearchId, Tab, tab};
+    use cosmic::widget::menu::action::MenuAction;
     use cosmic::widget::segmented_button;
 
     // The exhaustive match requires each new action to have a test case.
@@ -364,6 +365,40 @@ mod action_tests {
             let actual = action.message(target);
             let expected = expected(target);
             assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{action:?}");
+        }
+        let header_message = MenuAction::message(&action);
+        assert_eq!(
+            format!("{header_message:?}"),
+            format!("{:?}", expected(None))
+        );
+    }
+
+    #[test]
+    fn sidebar_routes_preserve_the_command_and_its_target() {
+        let mut sidebar = segmented_button::Model::<segmented_button::SingleSelect>::default();
+        let entity = sidebar.insert().id();
+        let search: SavedSearchId = ron::from_str("7").unwrap();
+        use NavMenuAction::*;
+        for action in [
+            ClearRecents,
+            EmptyTrash,
+            Open(entity),
+            OpenWith(entity),
+            OpenInNewTab(entity),
+            OpenInNewWindow(entity),
+            Preview(entity),
+            RunContextAction(entity, 5),
+            RemoveFromSidebar(entity),
+            ChangeSidebarLabel(entity),
+            ReselectFilePin(entity),
+            OpenSavedSearch(search),
+            EditSavedSearch(search),
+            RemoveSavedSearch(search),
+        ] {
+            let cosmic::Action::App(Message::NavMenuAction(dispatched)) = action.message() else {
+                panic!("unexpected routing for {action:?}");
+            };
+            assert_eq!(dispatched, action);
         }
     }
 

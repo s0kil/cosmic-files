@@ -7022,6 +7022,48 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_commands_use_the_clicked_ancestor() -> io::Result<()> {
+        use super::{Command, LocationMenuAction, PreviewKind};
+        use cosmic::widget::menu::action::MenuAction;
+
+        let fixture = tempfile::tempdir()?;
+        let parent = fixture.path().join("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child)?;
+        let mut tab = Tab::new(
+            Location::Path(child),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        for action in [
+            LocationMenuAction::OpenInNewTab(1),
+            LocationMenuAction::OpenInNewWindow(1),
+            LocationMenuAction::Preview(1),
+            LocationMenuAction::AddToSidebar(1),
+        ] {
+            let commands = tab.update(action.message(), Modifiers::empty());
+            let selected = match (action, commands.as_slice()) {
+                (LocationMenuAction::OpenInNewTab(_), [Command::OpenInNewTab(path)])
+                | (LocationMenuAction::OpenInNewWindow(_), [Command::OpenInNewWindow(path)])
+                | (LocationMenuAction::AddToSidebar(_), [Command::AddToSidebar(path)]) => path,
+                (LocationMenuAction::Preview(_), [Command::Preview(PreviewKind::Custom(item))]) => {
+                    item.0
+                        .path_opt()
+                        .expect("preview should address the ancestor")
+                }
+                _ => panic!("unexpected breadcrumb command for {action:?}"),
+            };
+            assert_eq!(selected, &parent);
+        }
+        let missing = LocationMenuAction::OpenInNewTab(usize::MAX).message();
+        assert!(tab.update(missing, Modifiers::empty()).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn scroll_anchor_follows_a_surviving_item_and_rejects_a_replacement() -> io::Result<()> {
         use super::{AbsoluteOffset, ItemLayout, Size};
 

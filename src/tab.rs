@@ -1117,7 +1117,17 @@ impl Tab {
             .iter()
             .find(|item| item.state.highlighted)
             .and_then(|item| item.location_opt.as_ref());
-        let selected: FxHashSet<_> = self.selected_locations().into_iter().collect();
+        let selected: FxHashMap<_, _> = self
+            .selected_items()
+            .filter_map(|item| {
+                let location = item.location_opt.as_ref()?;
+                let identity = location
+                    .path_opt()
+                    .zip(item.metadata.path_entry_metadata())
+                    .map(|(path, metadata)| SourceGuard::new(path.clone(), metadata));
+                Some((location, identity))
+            })
+            .collect();
         let mut focused = None;
         let mut clicked = None;
         let mut context = None;
@@ -1125,7 +1135,12 @@ impl Tab {
         let mut range_last = None;
         for (index, item) in items.iter_mut().enumerate() {
             let location = item.location_opt.as_ref();
-            item.state.selected = location.is_some_and(|location| selected.contains(location));
+            let previous_selection = location.and_then(|location| selected.get(location));
+            let replaced_selection = previous_selection
+                .and_then(Option::as_ref)
+                .zip(item.metadata.path_entry_metadata())
+                .is_some_and(|(identity, metadata)| !identity.matches_metadata(metadata));
+            item.state.selected = previous_selection.is_some() && !replaced_selection;
             item.state.highlighted = location.is_some() && location == highlighted;
             if location.is_some() {
                 if location == focused_location {
@@ -1138,7 +1153,7 @@ impl Tab {
                     context = Some(index);
                 }
             }
-            if let Some((first, last)) = range_locations {
+            if !replaced_selection && let Some((first, last)) = range_locations {
                 if location == Some(first) {
                     range_first = Some(index);
                 }
@@ -3253,15 +3268,28 @@ impl Tab {
                         self.invalidate_listing_order();
                     }
                     let mut metadata: BTreeMap<_, _> = metadata.into_iter().collect();
+                    let mut replaced_selection = false;
                     for item in self.items_opt.iter_mut().flatten() {
                         if let Some(path) = item.path_opt()
                             && let Some(replacement) = metadata.remove(path)
                             && let ItemMetadata::Path {
                                 metadata,
+                                link_metadata,
                                 children_opt,
                                 ..
                             } = &mut item.metadata
                         {
+                            if let Some(path) =
+                                item.location_opt.as_ref().and_then(Location::path_opt)
+                                && item.state.selected
+                                && link_metadata.is_none()
+                                && !SourceGuard::new(path.clone(), metadata)
+                                    .matches_metadata(&replacement)
+                            {
+                                item.state.selected = false;
+                                item.state.cut = false;
+                                replaced_selection = true;
+                            }
                             let changed = PreviewRevision::from_metadata(metadata)
                                 != PreviewRevision::from_metadata(&replacement);
                             *metadata = replacement;
@@ -3271,6 +3299,10 @@ impl Tab {
                                 item.reset_automatic_preview(self.config.icon_sizes);
                             }
                         }
+                    }
+                    if replaced_selection {
+                        self.select_range = None;
+                        self.drag_paths = None;
                     }
                     commands.extend(self.trigger_async_decode());
                     commands.push(Command::Iced(self.refresh_metadata(Vec::new()).into()));
@@ -7796,6 +7828,60 @@ mod tests {
         assert!(items[second_index].state.selected);
         assert_eq!(items[first_index].path_opt(), Some(&second));
         assert!(items[first_index].state.highlighted);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browse_selection_requires_reselecting_a_replaced_entry() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().to_path_buf();
+        let file = root.join("chosen.txt");
+        fs::write(&file, b"original")?;
+        let mut tab = Tab::new(
+            Location::Path(root.clone()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(scan_path(&root, IconSizes::default()));
+        tab.select_paths(vec![file.clone()]);
+
+        let modifiers = Modifiers::empty();
+        let refresh = |tab: &mut Tab| -> io::Result<()> {
+            let id = tab.storage_metadata.start().id();
+            tab.update(
+                Message::StorageMetadata(id, vec![(file.clone(), file.metadata()?)]),
+                modifiers,
+            );
+            Ok(())
+        };
+        fs::write(&file, b"edited in place")?;
+        refresh(&mut tab)?;
+        assert_eq!(tab.selected_locations(), [Location::Path(file.clone())]);
+
+        fs::rename(&file, root.join("first-original"))?;
+        fs::write(&file, b"first new identity")?;
+        refresh(&mut tab)?;
+        assert!(tab.selected_locations().is_empty());
+        assert_eq!(
+            tab.gallery_item().and_then(|item| item.path_opt()),
+            Some(&file)
+        );
+
+        tab.select_paths(vec![file.clone()]);
+        fs::rename(&file, root.join("second-original"))?;
+        fs::write(&file, b"second new identity")?;
+        tab.set_items(scan_path(&root, IconSizes::default()));
+        assert!(tab.selected_locations().is_empty());
+        assert_eq!(
+            tab.gallery_item().and_then(|item| item.path_opt()),
+            Some(&file)
+        );
+        tab.select_paths(vec![file.clone()]);
+        assert_eq!(tab.selected_locations(), [Location::Path(file)]);
         Ok(())
     }
 

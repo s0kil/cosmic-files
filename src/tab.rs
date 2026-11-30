@@ -430,6 +430,7 @@ pub enum Message {
     SearchResults(Arc<SearchUpdate>),
     SearchRow(Arc<SearchRowKey>, SearchRowInteraction),
     SearchSubmit,
+    SearchOptions(bool),
     SearchDirectRetry,
     SearchStop,
     SearchSort(SearchOrder),
@@ -682,6 +683,7 @@ struct SearchState {
     page: usize,
     rows: Vec<RankKey>,
     restore_selection: BTreeSet<PathBuf>,
+    options_open: bool,
 }
 
 struct SearchOrigin {
@@ -740,6 +742,7 @@ impl SearchState {
             page: 1,
             rows: Vec::new(),
             restore_selection: BTreeSet::new(),
+            options_open: false,
         })
     }
 
@@ -874,6 +877,7 @@ pub struct Tab {
     #[cfg(feature = "a11y")]
     search_controls_id: widget::Id,
     search_choice_ids: [widget::Id; 4],
+    search_options_id: widget::Id,
     #[cfg(feature = "a11y")]
     file_pane_id: widget::Id,
     #[cfg(feature = "a11y")]
@@ -888,6 +892,10 @@ pub struct Tab {
     window_id: Option<window::Id>,
     large_image_manager: LargeImageManager,
     gallery_requests: StorageRequests,
+    gallery_source: Option<(PathBuf, PreviewRevision)>,
+    gallery_close_id: widget::Id,
+    #[cfg(feature = "a11y")]
+    gallery_status_id: widget::Id,
 }
 
 fn count_directory_children(path: &Path, limit: usize) -> std::io::Result<Option<usize>> {
@@ -1047,6 +1055,7 @@ impl Tab {
             #[cfg(feature = "a11y")]
             search_controls_id: widget::Id::unique(),
             search_choice_ids: std::array::from_fn(|_| widget::Id::unique()),
+            search_options_id: widget::Id::unique(),
             #[cfg(feature = "a11y")]
             file_pane_id: widget::Id::unique(),
             #[cfg(feature = "a11y")]
@@ -1061,6 +1070,10 @@ impl Tab {
             window_id,
             large_image_manager: LargeImageManager::new(),
             gallery_requests: StorageRequests::default(),
+            gallery_source: None,
+            gallery_close_id: widget::Id::unique(),
+            #[cfg(feature = "a11y")]
+            gallery_status_id: widget::Id::unique(),
         }
     }
 
@@ -1109,7 +1122,17 @@ impl Tab {
             .iter()
             .find(|item| item.state.highlighted)
             .and_then(|item| item.location_opt.as_ref());
-        let selected: FxHashSet<_> = self.selected_locations().into_iter().collect();
+        let selected: FxHashMap<_, _> = self
+            .selected_items()
+            .filter_map(|item| {
+                let location = item.location_opt.as_ref()?;
+                let identity = location
+                    .path_opt()
+                    .zip(item.metadata.path_entry_metadata())
+                    .map(|(path, metadata)| SourceGuard::new(path.clone(), metadata));
+                Some((location, identity))
+            })
+            .collect();
         let mut focused = None;
         let mut clicked = None;
         let mut context = None;
@@ -1117,7 +1140,12 @@ impl Tab {
         let mut range_last = None;
         for (index, item) in items.iter_mut().enumerate() {
             let location = item.location_opt.as_ref();
-            item.state.selected = location.is_some_and(|location| selected.contains(location));
+            let previous_selection = location.and_then(|location| selected.get(location));
+            let replaced_selection = previous_selection
+                .and_then(Option::as_ref)
+                .zip(item.metadata.path_entry_metadata())
+                .is_some_and(|(identity, metadata)| !identity.matches_metadata(metadata));
+            item.state.selected = previous_selection.is_some() && !replaced_selection;
             item.state.highlighted = location.is_some() && location == highlighted;
             if location.is_some() {
                 if location == focused_location {
@@ -1130,7 +1158,7 @@ impl Tab {
                     context = Some(index);
                 }
             }
-            if let Some((first, last)) = range_locations {
+            if !replaced_selection && let Some((first, last)) = range_locations {
                 if location == Some(first) {
                     range_first = Some(index);
                 }
@@ -1177,11 +1205,7 @@ impl Tab {
     }
 
     pub(crate) fn selected_local_parent(&self) -> Option<&Path> {
-        let mut selected = self
-            .items_opt
-            .as_ref()?
-            .iter()
-            .filter(|item| item.state.selected);
+        let mut selected = self.selected_items();
         let item = selected.next()?;
         if selected.next().is_some() {
             return None;
@@ -1656,34 +1680,50 @@ impl Tab {
 
     pub(crate) fn close_gallery(&mut self) {
         self.gallery = false;
+        self.clear_gallery_decode();
+    }
+
+    fn clear_gallery_decode(&mut self) {
+        self.gallery_source = None;
         self.gallery_requests.cancel();
         self.large_image_manager.cancel_decoding_except(None);
         self.large_image_manager.clear_cache();
+    }
+
+    fn gallery_item(&self) -> Option<&Item> {
+        self.items_opt.as_ref()?.get(self.select_focus?)
+    }
+
+    fn gallery_revision(item: &Item) -> Option<PreviewRevision> {
+        match &item.metadata {
+            ItemMetadata::Path { metadata, .. } => Some(PreviewRevision::from_metadata(metadata)),
+            _ => None,
+        }
     }
 
     fn trigger_async_decode(&mut self) -> Vec<Command> {
         if !self.gallery {
             return Vec::new();
         }
-        let target = self
-            .select_focus
-            .and_then(|index| self.items_opt.as_ref()?.get(index))
-            .and_then(|item| {
-                let ItemThumbnail::Image(_, Some(dimensions)) = item.thumbnail_opt.as_ref()? else {
-                    return None;
-                };
-                should_use_tiling(dimensions.0, dimensions.1)
-                    .then_some((item.path_opt()?.clone(), *dimensions))
-            });
-        if self
-            .large_image_manager
-            .cancel_decoding_except(target.as_ref().map(|(path, _)| path.as_path()))
-        {
-            self.gallery_requests.cancel();
+        let target = self.gallery_item().and_then(|item| {
+            let ItemThumbnail::Image(_, Some(dimensions)) = item.thumbnail_opt.as_ref()? else {
+                return None;
+            };
+            if item.mime.type_() != mime::IMAGE || item.mime.subtype() == mime::SVG {
+                return None;
+            }
+            Some((
+                (item.path_opt()?.clone(), Self::gallery_revision(item)?),
+                *dimensions,
+            ))
+        });
+        if self.gallery_source.as_ref() != target.as_ref().map(|(source, _)| source) {
+            self.clear_gallery_decode();
         }
-        let Some((path, dimensions)) = target else {
+        let Some(((path, revision), dimensions)) = target else {
             return Vec::new();
         };
+        self.gallery_source = Some((path.clone(), revision));
 
         let display_dimensions = self
             .size_opt
@@ -1699,7 +1739,12 @@ impl Tab {
         let request = self.gallery_requests.start();
         vec![Command::Iced(
             cosmic::Task::future(async move {
-                let decode = decode_large_image(path.clone(), target_dimensions);
+                let decode = decode_large_image(
+                    path.clone(),
+                    target_dimensions,
+                    revision,
+                    should_use_tiling(dimensions.0, dimensions.1),
+                );
                 tokio::select! {
                     biased;
                     _ = request.canceled() => Message::ImageDecodeFailed(path, generation),
@@ -1936,7 +1981,12 @@ impl Tab {
         })
     }
 
-    pub(crate) fn search_controls(&self) -> Option<Element<'_, Message>> {
+    pub(crate) fn search_controls<'a, M: Clone + 'a>(
+        &'a self,
+        width: Option<f32>,
+        map: impl Fn(Message) -> M + Copy + 'a,
+        save: Option<Element<'a, M>>,
+    ) -> Option<Element<'a, M>> {
         let status = self.search_status()?;
         let search = self.search.as_ref()?;
         let cosmic_theme::Spacing {
@@ -1944,8 +1994,13 @@ impl Tab {
         } = theme::spacing();
 
         let mut controls = Vec::<Element<'_, Message>>::with_capacity(4);
+        let mut active_options = Vec::with_capacity(4);
         let scope = match &search.run.location {
             SearchLocation::Path(path) => {
+                active_options.push(match status.traversal {
+                    SearchTraversal::Recursive => fl!("search-folder-and-subfolders"),
+                    SearchTraversal::CurrentFolder => fl!("search-current-folder-only"),
+                });
                 let traversals = [SearchTraversal::Recursive, SearchTraversal::CurrentFolder];
                 controls.push(
                     widget::dropdown(
@@ -1966,6 +2021,22 @@ impl Tab {
             SearchLocation::Recents => fl!("search-by-name-in", location = fl!("recents")),
             SearchLocation::Trash => fl!("search-by-name-in", location = fl!("trash")),
         };
+        active_options.push(match status.order {
+            SearchOrder::Relevance => fl!("search-relevance"),
+            SearchOrder::Name => fl!("search-name-order"),
+            SearchOrder::Modified => fl!("search-modified-order"),
+        });
+        match status.filter.kind {
+            SearchKind::Any => {}
+            SearchKind::File => active_options.push(fl!("file")),
+            SearchKind::Folder => active_options.push(fl!("search-folder-kind")),
+        }
+        match status.filter.modified {
+            SearchModified::Any => {}
+            SearchModified::Last24Hours => active_options.push(fl!("search-last-24-hours")),
+            SearchModified::Last7Days => active_options.push(fl!("search-last-7-days")),
+            SearchModified::Last30Days => active_options.push(fl!("search-last-30-days")),
+        }
 
         let orders = [
             SearchOrder::Relevance,
@@ -2031,8 +2102,11 @@ impl Tab {
         ]);
 
         // Use ordinary rows and columns so the layout keeps child accessibility nodes.
-        let width = self.size_opt.get().map_or(0.0, |size| size.width);
-        let controls: Element<'_, Message> = if width >= 630.0 {
+        let width = width
+            .or_else(|| self.size_opt.get().map(|size| size.width))
+            .unwrap_or_default();
+        let compact = width < 630.0;
+        let controls: Element<'_, Message> = if !compact {
             widget::row::with_children(controls)
                 .spacing(space_xxs)
                 .into()
@@ -2153,14 +2227,64 @@ impl Tab {
             )),
             SearchSource::IndexDegraded => Some(fl!("search-index-degraded")),
         };
-        let scope_text = widget::text::caption(scope).ellipsize(text::Ellipsize::Middle(
-            text::EllipsizeHeightLimit::Lines(1),
-        ));
+        let scope_text = widget::text::caption(scope.clone())
+            .width(Length::Fill)
+            .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(
+                1,
+            )));
+        let mut scope_row = widget::row::with_capacity(3)
+            .spacing(space_xxs)
+            .align_y(Alignment::Center)
+            .push(widget::tooltip(
+                scope_text,
+                widget::text::body(scope),
+                widget::tooltip::Position::Bottom,
+            ));
+        if compact {
+            let disclosure = widget::button::text(fl!("search-options"))
+                .trailing_icon(widget::icon::from_name(if search.options_open {
+                    "pan-up-symbolic"
+                } else {
+                    "pan-down-symbolic"
+                }))
+                .id(self.search_options_id.clone())
+                .padding([space_xxs, space_xxs])
+                .on_press(Message::SearchOptions(!search.options_open));
+            #[cfg(feature = "a11y")]
+            let disclosure = mouse_area::MouseArea::new(disclosure)
+                .a11y_disclosure(self.search_options_id.clone(), search.options_open);
+            scope_row = scope_row.push(Element::from(disclosure).map(map));
+        }
+        if let Some(save) = save {
+            scope_row = scope_row.push(save);
+        }
         let mut column = widget::column::with_capacity(4)
             .spacing(space_xxs)
-            .push(scope_text);
+            .push(scope_row);
+        let inline_phase = (490.0..630.0).contains(&width)
+            && !search.options_open
+            && status.phase == SearchPhase::Complete
+            && status.source == SearchSource::Direct
+            && !status.has_more
+            && status.page == 1;
+        let mut phase = Some(Element::from(status_row.width(Length::Fill)).map(map));
+        if compact {
+            let active = widget::text::caption(active_options.join(" · "));
+            if inline_phase && let Some(phase) = phase.take() {
+                column = column.push(
+                    widget::row::with_capacity(2)
+                        .push(active.width(Length::FillPortion(5)))
+                        .push(widget::container(phase).width(Length::FillPortion(4)))
+                        .spacing(space_xxs)
+                        .align_y(Alignment::Center),
+                );
+            } else {
+                column = column.push(active);
+            }
+        }
         if matches!(search.run.location, SearchLocation::Path(_))
             && status.traversal == SearchTraversal::Recursive
+            && (!compact || search.options_open)
         {
             column = column.push(widget::text::caption(fl!("search-traversal-limit")));
         }
@@ -2170,9 +2294,15 @@ impl Tab {
         if let Some(exclusions) = mount_exclusions {
             column = column.push(widget::text::caption(exclusions));
         }
+        if !compact || search.options_open {
+            column = column.push(Element::from(controls).map(map));
+        }
+        if let Some(phase) = phase {
+            column = column.push(phase);
+        }
         Some(
-            widget::container(column.push(controls).push(status_row))
-                .padding([space_xxs, space_s])
+            widget::container(column)
+                .padding([if compact { 0 } else { space_xxs }, space_s])
                 .width(Length::Fill)
                 .into(),
         )
@@ -2216,6 +2346,7 @@ impl Tab {
                 && previous.run.location == search.run.location
             {
                 search.root_unavailable = previous.root_unavailable;
+                search.options_open = previous.options_open;
                 if search.phase != SearchPhase::Idle {
                     search.run.filter = previous.run.filter;
                 }
@@ -2848,10 +2979,17 @@ impl Tab {
                 }
             }
             Message::Gallery(gallery) => {
-                self.gallery = gallery;
-
                 if gallery {
+                    self.gallery = true;
+                    commands.push(Command::Iced(
+                        widget::button::focus(self.gallery_close_id.clone()).into(),
+                    ));
                     commands.extend(self.trigger_async_decode());
+                } else {
+                    self.close_gallery();
+                    if let Some(id) = self.select_focus_id() {
+                        commands.push(Command::Iced(widget::button::focus(id).into()));
+                    }
                 }
             }
             Message::GalleryPrevious | Message::GalleryNext => {
@@ -2895,21 +3033,33 @@ impl Tab {
                         .into(),
                     ));
                 }
-                if let Some(id) = self.select_focus_id() {
-                    commands.push(Command::Iced(widget::button::focus(id).into()));
-                }
             }
             Message::GalleryToggle => {
-                if let Some(indices) = self.column_sort() {
-                    for (_, item) in &indices {
-                        if item.state.selected && item.can_gallery() {
-                            if self.gallery {
-                                self.close_gallery();
-                            } else {
-                                self.gallery = true;
-                                commands.extend(self.trigger_async_decode());
+                if self.gallery {
+                    commands.extend(self.update(Message::Gallery(false), modifiers));
+                } else if let Some(indices) = self.column_sort() {
+                    let mut selected = indices
+                        .into_iter()
+                        .filter(|(_, item)| item.state.selected && !item.metadata.is_dir());
+                    if let Some((first, item)) = selected.next() {
+                        let index = if item.can_gallery() {
+                            Some(first)
+                        } else if let Some((next, item)) = selected.next() {
+                            item.can_gallery().then_some(next).or_else(|| {
+                                selected
+                                    .find_map(|(index, item)| item.can_gallery().then_some(index))
+                            })
+                        } else {
+                            Some(first)
+                        };
+                        if let Some(index) = index {
+                            if !self
+                                .gallery_item()
+                                .is_some_and(|item| item.state.selected && item.can_gallery())
+                            {
+                                self.select_focus = Some(index);
                             }
-                            break;
+                            commands.extend(self.update(Message::Gallery(true), modifiers));
                         }
                     }
                 }
@@ -3218,15 +3368,28 @@ impl Tab {
                         self.invalidate_listing_order();
                     }
                     let mut metadata: BTreeMap<_, _> = metadata.into_iter().collect();
+                    let mut replaced_selection = false;
                     for item in self.items_opt.iter_mut().flatten() {
                         if let Some(path) = item.path_opt()
                             && let Some(replacement) = metadata.remove(path)
                             && let ItemMetadata::Path {
                                 metadata,
+                                link_metadata,
                                 children_opt,
                                 ..
                             } = &mut item.metadata
                         {
+                            if let Some(path) =
+                                item.location_opt.as_ref().and_then(Location::path_opt)
+                                && item.state.selected
+                                && link_metadata.is_none()
+                                && !SourceGuard::new(path.clone(), metadata)
+                                    .matches_metadata(&replacement)
+                            {
+                                item.state.selected = false;
+                                item.state.cut = false;
+                                replaced_selection = true;
+                            }
                             let changed = PreviewRevision::from_metadata(metadata)
                                 != PreviewRevision::from_metadata(&replacement);
                             *metadata = replacement;
@@ -3237,6 +3400,11 @@ impl Tab {
                             }
                         }
                     }
+                    if replaced_selection {
+                        self.select_range = None;
+                        self.drag_paths = None;
+                    }
+                    commands.extend(self.trigger_async_decode());
                     commands.push(Command::Iced(self.refresh_metadata(Vec::new()).into()));
                 }
             }
@@ -3540,6 +3708,11 @@ impl Tab {
                     self.restart_search(search.run.order, None, 1, true);
                 }
             }
+            Message::SearchOptions(expanded) => {
+                if let Some(search) = &mut self.search {
+                    search.options_open = expanded;
+                }
+            }
             Message::SearchDirectRetry => {
                 if let Some(search) = &self.search
                     && search.phase != SearchPhase::Idle
@@ -3745,23 +3918,42 @@ impl Tab {
                         }
                     }
                 }
+                if self
+                    .gallery_item()
+                    .is_some_and(|item| item.state.button_id == id)
+                {
+                    commands.extend(self.trigger_async_decode());
+                }
             }
             Message::ImageDecodeFailed(path, generation) => {
-                if self.gallery {
+                if self.gallery
+                    && self
+                        .gallery_source
+                        .as_ref()
+                        .is_some_and(|(current, _)| *current == path)
+                {
                     self.large_image_manager.fail_if_current(path, generation);
                 }
             }
             Message::ImageDecoded(path, width, height, pixels, display_size, generation) => {
-                // Create handle from pre-decoded RGBA data (fast!)
-                let handle = widget::image::Handle::from_rgba(width, height, pixels);
-
-                // Store decoded image handle if generation still matches (not superseded)
-                self.large_image_manager.store_decoded_with_generation(
-                    path,
-                    handle,
-                    display_size,
-                    generation,
-                );
+                if self.gallery
+                    && self
+                        .gallery_source
+                        .as_ref()
+                        .is_some_and(|(current, revision)| {
+                            *current == path
+                                && self.gallery_item().and_then(Self::gallery_revision)
+                                    == Some(*revision)
+                        })
+                {
+                    let handle = widget::image::Handle::from_rgba(width, height, pixels);
+                    self.large_image_manager.store_decoded_with_generation(
+                        path,
+                        handle,
+                        display_size,
+                        generation,
+                    );
+                }
             }
             Message::ToggleSort(heading_option) => {
                 if !matches!(self.location, Location::Search(..)) {
@@ -4359,170 +4551,143 @@ impl Tab {
 
     pub fn gallery_view(&self) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
-            space_xxs,
-            space_xs,
-            space_m,
-            ..
+            space_xs, space_s, ..
         } = theme::spacing();
+        let item = self.gallery_item();
+        let name = item.map(|item| item.display_name.as_str());
+        let mut status = None;
+        let mut preview: Option<Element<'_, Message>> = None;
 
-        //TODO: display error messages when image not found?
-        let mut name_opt = None;
-        let mut element_opt: Option<Element<Message>> = None;
-        if let Some(index) = self.select_focus
-            && let Some(items) = &self.items_opt
-            && let Some(item) = items.get(index)
-        {
-            name_opt = Some(widget::text::heading(&item.display_name));
-            match item
-                .thumbnail_opt
-                .as_ref()
-                .unwrap_or(&ItemThumbnail::NotImage)
-            {
-                ItemThumbnail::NotImage => {}
-                ItemThumbnail::Image(handle, original_dims) => {
-                    // Determine which image to show based on async decode state
-                    let mut is_loading = false;
-                    let mut error_msg_opt = None;
-                    let image_handle = if let Some(path) = item.path_opt() {
-                        if let Some(error_msg) = self.large_image_manager.get_error(path) {
-                            error_msg_opt = Some(error_msg.clone());
-                            handle.clone()
+        if let Some(item) = item {
+            match item.thumbnail_opt.as_ref() {
+                Some(ItemThumbnail::Image(thumbnail, _)) => {
+                    let mut handle = thumbnail;
+                    if let Some((path, revision)) = &self.gallery_source
+                        && item.path_opt() == Some(path)
+                        && Self::gallery_revision(item) == Some(*revision)
+                    {
+                        if let Some(decoded) = self.large_image_manager.get_decoded(path) {
+                            handle = decoded;
+                        }
+                        if self.large_image_manager.get_error(path).is_some() {
+                            status = Some(fl!("gallery-preview-thumbnail-only"));
                         } else if self.large_image_manager.is_decoding(path) {
-                            // Currently decoding (initial or re-decode) --> show cached/thumbnail with loading indicator
-                            is_loading = true;
-                            // Use decoded handle if available (re-decode), otherwise thumbnail (initial decode)
-                            self.large_image_manager
-                                .get_decoded(path)
-                                .cloned()
-                                .unwrap_or_else(|| handle.clone())
-                        } else if let Some(decoded_handle) =
-                            self.large_image_manager.get_decoded(path)
-                        {
-                            // Decoded and not currently decoding --> use it
-                            decoded_handle.clone()
-                        } else if let Some((w, h)) = original_dims {
-                            // Check if image needs tiling
-                            if should_use_tiling(*w, *h) {
-                                // Large image --> show thumbnail only
-                                handle.clone()
-                            } else {
-                                // Normal-sized image --> load full resolution directly
-                                widget::image::Handle::from_path(path)
-                            }
-                        } else {
-                            // No dimensions available --> show thumbnail
-                            handle.clone()
+                            status = Some(fl!("gallery-preview-loading-detail"));
                         }
                     } else {
-                        handle.clone()
-                    };
-
-                    let content: cosmic::Element<'_, Message> =
-                        if let Some(error_msg) = error_msg_opt {
-                            widget::column::with_capacity(2)
-                                .push(widget::image(image_handle))
-                                .push(widget::text(format!("⚠ {}", error_msg)).size(13))
-                                .padding(space_xs)
-                                .align_x(cosmic::iced::Alignment::Center)
-                                .into()
-                        } else if is_loading {
-                            widget::column::with_capacity(2)
-                                .push(widget::image(image_handle))
-                                .push(widget::text("Loading higher resolution...").size(14))
-                                .padding(space_xs)
-                                .align_x(cosmic::iced::Alignment::Center)
-                                .into()
-                        } else {
-                            //TODO: use widget::image::viewer, when its zoom can be reset
-                            crate::load_image::loaded_image(image_handle).into()
-                        };
-
-                    element_opt = Some(widget::container(content).center(Length::Fill).into());
+                        status = Some(fl!("gallery-preview-thumbnail"));
+                    }
+                    preview = Some(crate::load_image::loaded_image(handle.clone()).into());
                 }
-                ItemThumbnail::Svg(handle) => {
-                    element_opt = Some(
+                Some(ItemThumbnail::Svg(handle)) => {
+                    preview = Some(
                         widget::svg(handle.clone())
                             .width(Length::Fill)
                             .height(Length::Fill)
                             .into(),
                     );
                 }
-                ItemThumbnail::Text(text) => {
-                    element_opt = Some(
-                        widget::container(
-                            widget::text_editor::text_editor(text)
-                                .padding(space_xxs)
-                                .style(text_editor_class),
-                        )
-                        .center(Length::Fill)
-                        .into(),
+                Some(ItemThumbnail::Text(text)) => {
+                    preview = Some(
+                        widget::text_editor::text_editor(text)
+                            .padding(space_xs)
+                            .style(text_editor_class)
+                            .into(),
                     );
                 }
-            }
-        }
-
-        let mut column = widget::column::with_capacity(2);
-        column = column.push(widget::space::vertical().height(Length::Fixed(space_m.into())));
-        {
-            let mut row = widget::row::with_capacity(5).align_y(Alignment::Center);
-            row = row.push(widget::space::horizontal());
-            if let Some(name) = name_opt {
-                row = row.push(name);
-            }
-            row = row.push(widget::space::horizontal());
-            row = row.push(
-                widget::button::icon(widget::icon::from_name("window-close-symbolic"))
-                    .class(theme::Button::Standard)
-                    .on_press(Message::Gallery(false)),
-            );
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_m.into())));
-            // This mouse area provides window drag while the header bar is hidden
-            let mouse_area = mouse_area::MouseArea::new(row)
-                .on_press(|_| Message::WindowDrag)
-                .on_double_click(|_| Message::WindowToggleMaximize);
-            column = column.push(mouse_area);
-        }
-        {
-            let mut row = widget::row::with_capacity(7).align_y(Alignment::Center);
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_m.into())));
-            row = row.push(
-                widget::button::icon(widget::icon::from_name("go-previous-symbolic"))
-                    .padding(space_xs)
-                    .class(theme::Button::Standard)
-                    .on_press(Message::GalleryPrevious),
-            );
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_xxs.into())));
-            if let Some(element) = element_opt {
-                row = row.push(element);
-            } else {
-                //TODO: what to do when no image?
-                row = row.push(space::horizontal().width(Length::Fill));
-                row = row.push(space::vertical().height(Length::Fill));
-            }
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_xxs.into())));
-            row = row.push(
-                widget::button::icon(widget::icon::from_name("go-next-symbolic"))
-                    .padding(space_xs)
-                    .class(theme::Button::Standard)
-                    .on_press(Message::GalleryNext),
-            );
-            row = row.push(widget::space::horizontal().width(Length::Fixed(space_m.into())));
-            column = column.push(row);
-        }
-
-        widget::container(column)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|theme| {
-                let cosmic = theme.cosmic();
-                let mut bg = cosmic.bg_color();
-                bg.alpha = 0.75;
-                widget::container::Style {
-                    background: Some(Color::from(bg).into()),
-                    ..Default::default()
+                Some(ItemThumbnail::NotImage) if item.can_gallery() => {
+                    status = Some(fl!("gallery-preview-unavailable"));
                 }
-            })
-            .into()
+                None if item.can_gallery()
+                    && item.state.allow_automatic_preview
+                    && item.path_opt().is_some() =>
+                {
+                    status = Some(fl!("gallery-preview-loading"));
+                }
+                _ => status = Some(fl!("gallery-preview-unsupported")),
+            }
+        } else {
+            status = Some(fl!("gallery-preview-missing"));
+        }
+
+        let status_label = status.clone();
+        let mut body = widget::column::with_capacity(2)
+            .spacing(space_xs)
+            .align_x(Alignment::Center);
+        if let Some(preview) = preview {
+            body = body.push(widget::container(preview).center(Length::Fill));
+        }
+        if let Some(status) = status {
+            body = body.push(widget::text::body(status));
+        }
+        let body = widget::container(body).center(Length::Fill);
+        #[cfg(feature = "a11y")]
+        let body = mouse_area::MouseArea::new(body).a11y_status(
+            self.gallery_status_id.clone(),
+            fl!(
+                "gallery-preview-announcement",
+                filename = name.unwrap_or_default(),
+                status = status_label.unwrap_or_else(|| fl!("gallery-preview-ready"))
+            ),
+        );
+        #[cfg(not(feature = "a11y"))]
+        let _ = status_label;
+
+        let mut previous = false;
+        let mut next = false;
+        let mut past_focus = false;
+        if let Some(indices) = self.column_sort() {
+            for (index, item) in indices {
+                if self.select_focus == Some(index) {
+                    past_focus = true;
+                } else if item.can_gallery() {
+                    if past_focus {
+                        next = true;
+                        break;
+                    }
+                    previous = true;
+                }
+            }
+        }
+
+        let header = mouse_area::MouseArea::new(
+            widget::row::with_children([
+                widget::text::heading(name.unwrap_or_default())
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::standard(fl!("gallery-close"))
+                    .id(self.gallery_close_id.clone())
+                    .on_press(Message::Gallery(false))
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(space_xs),
+        )
+        .on_press(|_| Message::WindowDrag)
+        .on_double_click(|_| Message::WindowToggleMaximize);
+        let navigation = widget::row::with_children([
+            widget::space::horizontal().into(),
+            widget::button::standard(fl!("gallery-previous"))
+                .on_press_maybe(previous.then_some(Message::GalleryPrevious))
+                .into(),
+            widget::button::standard(fl!("gallery-next"))
+                .on_press_maybe(next.then_some(Message::GalleryNext))
+                .into(),
+            widget::space::horizontal().into(),
+        ])
+        .spacing(space_xs);
+        widget::container(
+            widget::column::with_children([header.into(), body.into(), navigation.into()])
+                .spacing(space_xs),
+        )
+        .padding(space_s)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|theme| widget::container::Style {
+            background: Some(Color::from(theme.cosmic().bg_color()).into()),
+            ..Default::default()
+        })
+        .into()
     }
 
     fn list_heading_sort(&self) -> Option<(HeadingOptions, bool)> {
@@ -6326,26 +6491,28 @@ impl Tab {
                 }
             }
             let mut scheduled = 0;
-            for item in visible_items
-                .into_iter()
-                .filter_map(|index| items.get(index))
+            let gallery_index = self.gallery.then_some(self.select_focus).flatten();
+            let preview_indices = gallery_index.into_iter().chain(
+                visible_items
+                    .into_iter()
+                    .filter(|&index| Some(index) != gallery_index),
+            );
+            for (index, item) in
+                preview_indices.filter_map(|index| items.get(index).map(|item| (index, item)))
             {
                 if !item.state.allow_automatic_preview || item.thumbnail_opt.is_some() {
                     // Skip items that already have a mime type and thumbnail
                     continue;
                 }
 
-                match item.state.rect_opt.get() {
-                    Some(rect) => {
-                        if !rect.intersects(&visible_rect) {
-                            // Skip items that are not visible
-                            continue;
-                        }
-                    }
-                    None => {
-                        // Skip items with no determined rect (this should include hidden items)
-                        continue;
-                    }
+                if Some(index) != gallery_index
+                    && !item
+                        .state
+                        .rect_opt
+                        .get()
+                        .is_some_and(|rect| rect.intersects(&visible_rect))
+                {
+                    continue;
                 }
 
                 let Some(path) = item.path_opt().cloned() else {
@@ -6466,6 +6633,12 @@ impl Tab {
                                         let permit =
                                             THUMB_SEMAPHORE.acquire_many(permits).await.unwrap();
 
+                                        let failed = Message::Thumbnail(
+                                            id.clone(),
+                                            path.clone(),
+                                            source,
+                                            ItemThumbnail::NotImage,
+                                        );
                                         tokio::task::spawn_blocking(move || {
                                             // The subscription can disappear while decoding.
                                             let _permit = permit;
@@ -6501,8 +6674,7 @@ impl Tab {
                                                 ))
                                         })
                                         .await
-                                        .ok()
-                                        .flatten()
+                                        .unwrap_or(Some(failed))
                                     };
 
                                     if let Some(message) = message {
@@ -7758,6 +7930,60 @@ mod tests {
         assert!(items[second_index].state.selected);
         assert_eq!(items[first_index].path_opt(), Some(&second));
         assert!(items[first_index].state.highlighted);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browse_selection_requires_reselecting_a_replaced_entry() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().to_path_buf();
+        let file = root.join("chosen.txt");
+        fs::write(&file, b"original")?;
+        let mut tab = Tab::new(
+            Location::Path(root.clone()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(scan_path(&root, IconSizes::default()));
+        tab.select_paths(vec![file.clone()]);
+
+        let modifiers = Modifiers::empty();
+        let refresh = |tab: &mut Tab| -> io::Result<()> {
+            let id = tab.storage_metadata.start().id();
+            tab.update(
+                Message::StorageMetadata(id, vec![(file.clone(), file.metadata()?)]),
+                modifiers,
+            );
+            Ok(())
+        };
+        fs::write(&file, b"edited in place")?;
+        refresh(&mut tab)?;
+        assert_eq!(tab.selected_locations(), [Location::Path(file.clone())]);
+
+        fs::rename(&file, root.join("first-original"))?;
+        fs::write(&file, b"first new identity")?;
+        refresh(&mut tab)?;
+        assert!(tab.selected_locations().is_empty());
+        assert_eq!(
+            tab.gallery_item().and_then(|item| item.path_opt()),
+            Some(&file)
+        );
+
+        tab.select_paths(vec![file.clone()]);
+        fs::rename(&file, root.join("second-original"))?;
+        fs::write(&file, b"second new identity")?;
+        tab.set_items(scan_path(&root, IconSizes::default()));
+        assert!(tab.selected_locations().is_empty());
+        assert_eq!(
+            tab.gallery_item().and_then(|item| item.path_opt()),
+            Some(&file)
+        );
+        tab.select_paths(vec![file.clone()]);
+        assert_eq!(tab.selected_locations(), [Location::Path(file)]);
         Ok(())
     }
 

@@ -31,9 +31,7 @@ use std::sync::Arc;
 use std::time::{self, Instant};
 use std::{env, fmt, fs};
 
-use crate::app::{
-    Action, ContextPage, Message as AppMessage, PreviewItem, PreviewKind, REPLACE_BUTTON_ID,
-};
+use crate::app::{Action, ContextPage, Message as AppMessage, PreviewItem, PreviewKind};
 use crate::config::{
     Config, DialogConfig, State, TIME_CONFIG_ID, ThumbCfg, TimeConfig, TypeToSearch,
 };
@@ -509,6 +507,7 @@ enum DialogPage {
     Replace {
         location: Location,
         filename: String,
+        cancel_id: widget::Id,
     },
     PathError(String),
 }
@@ -1328,17 +1327,21 @@ impl Application for App {
                         .spacing(space_xxs),
                     )
             }
-            DialogPage::Replace { filename, .. } => widget::dialog()
+            DialogPage::Replace {
+                filename,
+                cancel_id,
+                ..
+            } => widget::dialog()
                 .title(fl!("replace-title", filename = filename.as_str()))
                 .icon(widget::icon::from_name("dialog-question").size(64))
                 .body(fl!("replace-warning"))
                 .primary_action(
-                    widget::button::suggested(fl!("replace"))
-                        .on_press(Message::DialogComplete)
-                        .id(REPLACE_BUTTON_ID.clone()),
+                    widget::button::destructive(fl!("replace")).on_press(Message::DialogComplete),
                 )
                 .secondary_action(
-                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    widget::button::standard(fl!("cancel"))
+                        .id(cancel_id.clone())
+                        .on_press(Message::DialogCancel),
                 ),
             DialogPage::PathError(error) => widget::dialog()
                 .title(fl!("failed"))
@@ -1586,7 +1589,9 @@ impl Application for App {
                         },
                     );
                 }
-                Some(DialogPage::Replace { location, filename }) => {
+                Some(DialogPage::Replace {
+                    location, filename, ..
+                }) => {
                     self.dialog_pages.pop_front();
                     if self.tab.location == location
                         && matches!(&self.flags.kind, DialogKind::SaveFile { filename: current } if current == &filename)
@@ -1988,9 +1993,13 @@ impl Application for App {
                             )));
                         }
                         Some(PathKind::File) if !replace => {
-                            self.dialog_pages
-                                .push_back(DialogPage::Replace { location, filename });
-                            return widget::button::focus(REPLACE_BUTTON_ID.clone());
+                            let cancel_id = widget::Id::unique();
+                            self.dialog_pages.push_back(DialogPage::Replace {
+                                location,
+                                filename,
+                                cancel_id: cancel_id.clone(),
+                            });
+                            return widget::button::focus(cancel_id);
                         }
                         Some(PathKind::File | PathKind::Missing) => {
                             self.result_opt = Some(DialogResult::Open(vec![path]));
@@ -2286,8 +2295,8 @@ impl Application for App {
         if let Some(filter) = self.tab.folder_filter_view() {
             col = col.push(filter.map(Message::TabMessage));
         }
-        if let Some(search) = self.tab.search_controls() {
-            col = col.push(search.map(Message::TabMessage));
+        if let Some(search) = self.tab.search_controls(None, Message::TabMessage, None) {
+            col = col.push(search);
         }
 
         col = col.push(

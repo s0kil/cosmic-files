@@ -12,7 +12,7 @@ use tokio::sync::{Mutex as TokioMutex, mpsc};
 use walkdir::WalkDir;
 use zip::AesMode::Aes256;
 
-use crate::app::{ArchiveType, DialogPage, Message, REPLACE_BUTTON_ID};
+use crate::app::{ArchiveType, DialogPage, Message};
 use crate::config::IconSizes;
 use crate::item::item_from_path;
 use crate::spawn_detached::spawn_detached;
@@ -35,10 +35,10 @@ pub mod recursive;
 
 async fn handle_replace(
     msg_tx: Arc<TokioMutex<Sender<Message>>>,
+    controller: Controller,
     file_from: PathBuf,
     file_to: PathBuf,
-    multiple: bool,
-    conflict_count: usize,
+    can_apply_to_remaining: bool,
     can_replace: bool,
 ) -> ReplaceResult {
     let item_from = match item_from_path(file_from, IconSizes::default()) {
@@ -58,23 +58,32 @@ async fn handle_replace(
     };
 
     let (tx, mut rx) = mpsc::channel(1);
-    let _ = msg_tx
+    let sent = msg_tx
         .lock()
         .await
         .send(Message::DialogPush(
             DialogPage::Replace {
+                request_id: cosmic::widget::Id::unique(),
+                operation_id: controller.operation_id(),
                 from: item_from,
                 to: item_to,
-                multiple,
+                can_apply_to_remaining,
                 apply_to_all: false,
-                conflict_count,
                 can_replace,
                 tx,
             },
-            can_replace.then(|| REPLACE_BUTTON_ID.clone()),
+            None,
         ))
         .await;
-    rx.recv().await.unwrap_or(ReplaceResult::Cancel)
+    if sent.is_err() {
+        return ReplaceResult::Cancel;
+    }
+
+    tokio::select! {
+        biased;
+        _ = controller.until_cancelled() => ReplaceResult::Cancel,
+        reply = rx.recv() => reply.unwrap_or(ReplaceResult::Cancel),
+    }
 }
 
 fn get_directory_name(file_name: &str) -> &str {
@@ -187,14 +196,15 @@ async fn copy_or_move(
 
         {
             let msg_tx = msg_tx.clone();
+            let controller = controller.clone();
             context = context.on_replace(move |op, conflict_count, can_replace| {
                 let msg_tx = msg_tx.clone();
                 Box::pin(handle_replace(
                     msg_tx,
+                    controller.clone(),
                     op.from.clone(),
                     op.to.clone(),
-                    true,
-                    conflict_count,
+                    conflict_count > 1,
                     can_replace,
                 ))
             });
@@ -496,7 +506,7 @@ impl std::fmt::Display for OperationError {
 impl Operation {
     pub fn pending_text(&self, ratio: f32, state: ControllerState) -> String {
         let percent = (ratio * 100.0) as i32;
-        let progress = || match state {
+        let progress = match state {
             ControllerState::Running | ControllerState::Completed => {
                 fl!("progress", percent = percent)
             }
@@ -504,6 +514,11 @@ impl Operation {
             ControllerState::Cancelled => fl!("progress-cancelled", percent = percent),
             ControllerState::Failed => fl!("progress-failed", percent = percent),
         };
+        self.pending_text_with_progress(progress)
+    }
+
+    pub(crate) fn pending_text_with_progress(&self, progress: String) -> String {
+        let progress = || progress.as_str();
         match self {
             Self::Compress { paths, to, .. } => fl!(
                 "compressing",

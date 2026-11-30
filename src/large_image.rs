@@ -236,14 +236,24 @@ pub fn check_memory_available(width: u32, height: u32) -> (bool, Option<String>)
 pub async fn decode_large_image(
     path: PathBuf,
     target_dimensions: Option<(u32, u32)>,
+    revision: crate::thumbnail_cacher::PreviewRevision,
+    tiled: bool,
 ) -> Option<(PathBuf, u32, u32, Vec<u8>)> {
     let permit = crate::tab::THUMB_SEMAPHORE
-        .acquire_many(*crate::tab::PREVIEW_WORKERS as u32)
+        .acquire_many(if tiled {
+            *crate::tab::PREVIEW_WORKERS as u32
+        } else {
+            1
+        })
         .await
         .ok()?;
     // Decode image in blocking thread pool (CPU-intensive work should not block)
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let current = || crate::thumbnail_cacher::PreviewRevision::read(&path).ok() == Some(revision);
+        if !current() {
+            return None;
+        }
         log::info!("Starting async decode of {}", path.display());
 
         // Use ImageReader with explicit memory limits to avoid "Memory limit exceeded" errors
@@ -300,7 +310,7 @@ pub async fn decode_large_image(
                                 };
 
                                 let pixels = final_img.into_raw();
-                                Some((path, width, height, pixels))
+                                current().then_some((path, width, height, pixels))
                             }
                             Err(e) => {
                                 log::warn!("Failed to decode {}: {}", path.display(), e);
@@ -369,15 +379,7 @@ impl LargeImageManager {
         generation: u64,
     ) -> bool {
         // Check if this decode is still current (not superseded by a newer one)
-        if let Some(&current_gen) = self.decode_generations.get(&path)
-            && generation != current_gen
-        {
-            log::info!(
-                "Discarding outdated decode for {} (generation {} != current {})",
-                path.display(),
-                generation,
-                current_gen
-            );
+        if self.decode_generations.get(&path) != Some(&generation) {
             return false;
         }
 

@@ -36,6 +36,7 @@ enum AccessibleContent {
     Selection { id: Id, selected: bool },
     Status { id: Id, text: String },
     Group { id: Id, label: String },
+    Disclosure { id: Id, expanded: bool },
     ColumnHeader { id: Id, ascending: Option<bool> },
     Decorative,
 }
@@ -89,6 +90,12 @@ impl<'a, Message> MouseArea<'a, Message> {
     #[cfg(feature = "a11y")]
     pub(crate) fn a11y_group(mut self, id: Id, label: String) -> Self {
         self.accessible = Some(AccessibleContent::Group { id, label });
+        self
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_disclosure(mut self, id: Id, expanded: bool) -> Self {
+        self.accessible = Some(AccessibleContent::Disclosure { id, expanded });
         self
     }
 
@@ -636,6 +643,16 @@ where
             {
                 row.node_mut().set_selected(*selected);
                 row.node_mut().clear_disabled();
+            }
+        }
+        if let Some(AccessibleContent::Disclosure { id, expanded }) = &self.accessible {
+            let id = A11yId::from(id.clone());
+            if let Some(button) = child
+                .root_mut()
+                .iter_mut()
+                .find(|node| IdEq::eq(node.id(), &id))
+            {
+                button.node_mut().set_expanded(*expanded);
             }
         }
         if let Some(AccessibleContent::ColumnHeader { id, ascending }) = &self.accessible {

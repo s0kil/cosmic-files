@@ -195,7 +195,7 @@ replace-warning-same-operation = This operation already placed an item here. Cho
 original-file = Original file
 replace-with = Replace with
 apply-to-all = Apply to all
-apply-replace-or-skip-to-all = Apply Replace or Skip to all ({ $count })
+apply-conflict-choice-to-remaining = Apply Replace or Skip to remaining conflicts in this transfer
 keep-both = Keep both
 skip = Skip
 
@@ -506,3 +506,29 @@ operation-trash-target = Move { $selection } to Trash
 operation-delete-target = Permanently delete { $selection }
 
 operation-destination-unverified = The destination could not be verified. The source is still in place.
+operation-waiting-for-conflict = Waiting for a file conflict decision
+operations-waiting-for-conflict = { $count ->
+    [one] One operation is waiting for a file conflict decision
+   *[other] { $count } operations are waiting for file conflict decisions
+    }
+transfer-cancelled-no-confirmed-output = No top-level items were confirmed as placed.
+transfer-cancelled-placed = { $count ->
+    [one] One top-level item was placed. A folder may be incomplete.
+   *[other] { $count } top-level items were placed. Folders may be incomplete.
+    }
+gallery-close = Close preview
+gallery-previous = Previous
+gallery-next = Next
+gallery-preview-loading = Loading preview…
+gallery-preview-loading-detail = Showing a thumbnail while the detailed preview loads…
+gallery-preview-thumbnail-only = Showing a thumbnail. The detailed preview could not load.
+gallery-preview-unavailable = Preview unavailable. The file may be unreadable or exceed the preview limits.
+gallery-preview-unsupported = This item has no supported preview.
+gallery-preview-missing = The preview item is unavailable.
+gallery-preview-ready = Preview ready
+gallery-preview-announcement = { $filename }: { $status }
+open-containing-folder = Open containing folder
+close-details = Close details
+active-pane = { $pane } (active)
+pane-items-selected = { $count } selected
+gallery-preview-thumbnail = Thumbnail preview

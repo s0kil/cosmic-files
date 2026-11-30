@@ -118,9 +118,6 @@ static FAVORITE_PATH_ERROR_REMOVE_BUTTON_ID: LazyLock<widget::Id> =
 static MOUNT_ERROR_TRY_AGAIN_BUTTON_ID: LazyLock<widget::Id> =
     LazyLock::new(|| widget::Id::new("mount-error-try-again-button"));
 
-pub(crate) static REPLACE_BUTTON_ID: LazyLock<widget::Id> =
-    LazyLock::new(|| widget::Id::new("replace-button"));
-
 #[derive(Clone, Debug)]
 pub enum Mode {
     App,
@@ -459,6 +456,8 @@ pub enum Message {
     OpenInNewWindow(Option<Entity>),
     OpenSelectedDirectories(Entity, Location, Vec<PathBuf>, bool),
     OpenItemLocation(Option<Entity>),
+    OpenContainingFolder(Entity),
+    CloseCompactDetails,
     OpenWithBrowse,
     OpenWithDialog(Option<Entity>),
     OpenWithSelection(usize),
@@ -497,7 +496,8 @@ pub enum Message {
     RescanTrash,
     RemoveFromRecents(Option<Entity>),
     Rename(Option<Entity>),
-    ReplaceResult(ReplaceResult),
+    ReplaceScope(widget::Id, bool),
+    ReplaceResult(widget::Id, ReplaceResult),
     RestoreFromTrash(Option<Entity>),
     SaveSortNames,
     ScrollTab(i16),
@@ -665,11 +665,12 @@ pub enum DialogPage {
         dir: bool,
     },
     Replace {
+        request_id: widget::Id,
+        operation_id: Option<u64>,
         from: Box<Item>,
         to: Box<Item>,
-        multiple: bool,
+        can_apply_to_remaining: bool,
         apply_to_all: bool,
-        conflict_count: usize,
         can_replace: bool,
         tx: mpsc::Sender<ReplaceResult>,
     },
@@ -763,13 +764,16 @@ impl DialogPages {
     }
 
     pub fn push_back(&mut self, page: DialogPage) -> Task<Message> {
-        let task = if self.pages.is_empty() {
-            Task::done(cosmic::Action::App(Message::DesktopDialogs(true)))
+        let first = self.pages.is_empty();
+        self.pages.push_back(page);
+        if first {
+            Task::batch([
+                Task::done(cosmic::Action::App(Message::DesktopDialogs(true))),
+                self.focus_current_conflict(),
+            ])
         } else {
             Task::none()
-        };
-        self.pages.push_back(page);
-        task
+        }
     }
 
     pub fn push_front(&mut self, page: DialogPage) -> Task<Message> {
@@ -785,12 +789,43 @@ impl DialogPages {
     #[must_use]
     pub fn pop_front(&mut self) -> Option<(DialogPage, Task<Message>)> {
         let page = self.pages.pop_front()?;
-        let task = if self.pages.is_empty() {
+        Some((page, self.after_front_changed()))
+    }
+
+    fn focus_current_conflict(&self) -> Task<Message> {
+        match self.front() {
+            Some(DialogPage::Replace { request_id, .. }) => focus(request_id.clone()),
+            _ => Task::none(),
+        }
+    }
+
+    fn after_front_changed(&self) -> Task<Message> {
+        if self.pages.is_empty() {
             Task::done(cosmic::Action::App(Message::DesktopDialogs(false)))
         } else {
-            Task::none()
+            self.focus_current_conflict()
+        }
+    }
+
+    fn discard_conflicts(&mut self, id: Option<u64>) -> Task<Message> {
+        let matches_job = |page: &DialogPage| {
+            matches!(page, DialogPage::Replace { operation_id: Some(operation), .. }
+                if id.is_none_or(|id| id == *operation))
         };
-        Some((page, task))
+        let front_changed = self.front().is_some_and(matches_job);
+        self.pages.retain(|page| !matches_job(page));
+        if front_changed {
+            self.after_front_changed()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn waiting_for_conflict(&self, id: u64) -> bool {
+        self.pages.iter().any(|page| {
+            matches!(page, DialogPage::Replace { operation_id: Some(operation), .. }
+                if id == *operation)
+        })
     }
 
     pub fn update_front(&mut self, page: DialogPage) {
@@ -1013,6 +1048,79 @@ mod closed_tab_tests {
             },
         )
         .0
+    }
+
+    #[tokio::test]
+    async fn conflict_responses_cannot_answer_the_next_transfer() -> io::Result<()> {
+        let mut app = app_for_tabs();
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("report.txt");
+        fs::write(&path, b"original")?;
+        let item = item_from_path(path, IconSizes::default()).map_err(io::Error::other)?;
+
+        let mut prompts = Vec::new();
+        for id in [10, 11, 12] {
+            let operation = Operation::Copy {
+                paths: vec![],
+                to: fixture.path().to_path_buf(),
+            };
+            app.pending_operations
+                .insert(id, (operation, Controller::for_operation(id)));
+            let (tx, rx) = mpsc::channel(1);
+            let request_id = widget::Id::unique();
+            let _ = app.push_dialog(
+                DialogPage::Replace {
+                    request_id: request_id.clone(),
+                    operation_id: Some(id),
+                    from: Box::new(item.clone()),
+                    to: Box::new(item.clone()),
+                    can_apply_to_remaining: id != 12,
+                    apply_to_all: false,
+                    can_replace: true,
+                    tx,
+                },
+                None,
+            );
+            prompts.push((request_id, rx));
+            assert!(app.dialog_pages.waiting_for_conflict(id));
+        }
+
+        let _ = app.update(Message::PendingCancel(11));
+        assert!(!app.dialog_pages.waiting_for_conflict(11));
+        assert!(matches!(
+            prompts[1].1.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        let _ = app.update(Message::ReplaceScope(prompts[0].0.clone(), true));
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(DialogPage::Replace {
+                apply_to_all: true,
+                ..
+            })
+        ));
+        let _ = app.update(Message::ReplaceResult(
+            prompts[0].0.clone(),
+            ReplaceResult::Skip(true),
+        ));
+        let _ = app.update(Message::ReplaceResult(
+            prompts[0].0.clone(),
+            ReplaceResult::Replace(true),
+        ));
+        let _ = app.update(Message::ReplaceScope(prompts[2].0.clone(), true));
+        assert!(matches!(
+            app.dialog_pages.front(),
+            Some(DialogPage::Replace {
+                operation_id: Some(12),
+                apply_to_all: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            prompts[2].1.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        Ok(())
     }
 
     async fn deliver_tab_results(app: &mut App, tasks: Task<Message>) {
@@ -1581,10 +1689,12 @@ pub struct App {
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
     overlap: FxHashMap<String, (window::Id, Rectangle)>,
     pending_operation_id: u64,
+    compact_details_close_id: widget::Id,
     pending_operations: BTreeMap<u64, (Operation, Controller)>,
     progress_operations: BTreeSet<u64>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, Controller, String)>,
+    cancelled_transfers: BTreeMap<u64, (Operation, usize, Vec<PathBuf>)>,
     #[cfg(feature = "a11y")]
     operation_announcement: OperationAnnouncement,
     search_id: widget::Id,
@@ -1618,12 +1728,61 @@ pub struct App {
 }
 
 impl App {
+    fn uses_compact_details(&self) -> bool {
+        matches!(self.mode, Mode::App)
+            && self.core.window.show_context
+            && matches!(self.context_page, ContextPage::Preview(..))
+            && self.size.map_or_else(
+                || self.core.is_condensed(),
+                |size| {
+                    size.width
+                        < if self.split_panes.is_some() {
+                            1160.0
+                        } else {
+                            920.0
+                        }
+                },
+            )
+    }
+
+    fn focus_compact_details(&self) -> Task<Message> {
+        if self.uses_compact_details()
+            && self.dialog_pages.front().is_none()
+            && !self
+                .tab_model
+                .active_data::<Tab>()
+                .is_some_and(|tab| tab.gallery)
+        {
+            focus(self.compact_details_close_id.clone())
+        } else {
+            Task::none()
+        }
+    }
+
+    fn focus_active_file(&self) -> Task<Message> {
+        self.tab_model
+            .active_data::<Tab>()
+            .and_then(Tab::select_focus_id)
+            .map_or_else(Task::none, focus)
+    }
+
     /// Returns true if the clipboard cache contains pasteable content
     fn clipboard_has_content(&self) -> bool {
         !matches!(self.clipboard_cache, ClipboardCache::Empty)
     }
 
     fn push_dialog(&mut self, page: DialogPage, focus_id: Option<widget::Id>) -> Task<Message> {
+        if let DialogPage::Replace {
+            operation_id: Some(id),
+            ..
+        } = &page
+            && self
+                .pending_operations
+                .get(id)
+                .is_none_or(|(_, controller)| controller.is_cancelled())
+        {
+            return Task::none();
+        }
         let t = self.dialog_pages.push_back(page);
         if let Some(focus_id) = focus_id {
             Task::batch([t, focus(focus_id)])
@@ -2326,7 +2485,7 @@ impl App {
         Some(snapshot)
     }
 
-    fn pane_contents(&self, entity: Entity) -> Element<'_, Message> {
+    fn pane_contents(&self, entity: Entity, width: Option<f32>) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
             space_xxs, space_s, ..
         } = theme::spacing();
@@ -2337,20 +2496,21 @@ impl App {
                 tab_column = tab_column
                     .push(filter.map(move |message| Message::TabMessage(Some(entity), message)));
             }
-            if let Some(search) = tab.search_controls() {
-                tab_column = tab_column
-                    .push(search.map(move |message| Message::TabMessage(Some(entity), message)));
-                if app_mode
-                    && matches!(&tab.location,
-                        Location::Search(SearchLocation::Path(_), query, ..)
-                            if !query.trim().is_empty())
-                {
-                    tab_column = tab_column.push(
-                        widget::button::text(fl!("save-search"))
-                            .leading_icon(icon::from_name("bookmark-new-symbolic"))
-                            .on_press(Message::SaveSearch(entity)),
-                    );
-                }
+            let save = (app_mode
+                && matches!(&tab.location, Location::Search(SearchLocation::Path(_), query, ..)
+                    if !query.trim().is_empty()))
+            .then(|| {
+                widget::button::text(fl!("save-search"))
+                    .padding([space_xxs, space_xxs])
+                    .on_press(Message::SaveSearch(entity))
+                    .into()
+            });
+            if let Some(search) = tab.search_controls(
+                width,
+                move |message| Message::TabMessage(Some(entity), message),
+                save,
+            ) {
+                tab_column = tab_column.push(search);
             }
             if app_mode && tab.storage_error.is_some() {
                 let location = match &tab.location {
@@ -2398,6 +2558,19 @@ impl App {
                     )
                     .map(move |message| Message::TabMessage(Some(entity), message));
                 tab_column = tab_column.push(tab_view);
+                if app_mode
+                    && tab.search_status().is_some()
+                    && tab.selected_local_parent().is_some()
+                {
+                    tab_column = tab_column.push(
+                        widget::container(
+                            widget::button::text(fl!("open-containing-folder"))
+                                .padding([space_xxs, space_xxs])
+                                .on_press(Message::OpenContainingFolder(entity)),
+                        )
+                        .padding([0, space_s]),
+                    );
+                }
             }
         }
 
@@ -2410,11 +2583,12 @@ impl App {
             let wide = size.width >= MIN_SPLIT_CONTENT_WIDTH;
             self.split_views_visible.set(wide);
             if !wide {
-                return self.pane_contents(active);
+                return self.pane_contents(active, Some(size.width));
             }
 
             let pane = |entity| -> Element<'_, Message> {
-                let contents = self.pane_contents(entity);
+                let width = (size.width - 1.0 - 2.0 * f32::from(theme::spacing().space_xxs)) / 2.0;
+                let contents = self.pane_contents(entity, Some(width));
                 let selectable = if active == entity {
                     contents
                 } else {
@@ -2684,7 +2858,7 @@ impl App {
         local_destination: Option<PathBuf>,
     ) -> Task<Message> {
         let id = self.pending_operation_id;
-        let controller = Controller::default();
+        let controller = Controller::for_operation(id);
         let compio_tx = self.compio_tx.clone();
 
         self.pending_operation_id += 1;
@@ -2827,8 +3001,6 @@ impl App {
         let mut updated_paths = FxHashSet::default();
         let mut updated_trash = false;
         for (id, op_sel_pending) in completed {
-            op_sel.ignored.extend(op_sel_pending.ignored);
-            op_sel.selected.extend(op_sel_pending.selected);
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
                 let cancelled = controller.is_cancelled();
                 #[cfg(feature = "a11y")]
@@ -2909,6 +3081,7 @@ impl App {
                     self.complete_operations.insert(id, op);
                 } else {
                     self.progress_operations.remove(&id);
+                    self.record_cancelled_transfer(id, op, &op_sel_pending.selected);
                     commands.push(
                         self.toasts
                             .push(widget::toaster::Toast::new(fl!("cancelled")))
@@ -2916,6 +3089,8 @@ impl App {
                     );
                 }
             }
+            op_sel.ignored.extend(op_sel_pending.ignored);
+            op_sel.selected.extend(op_sel_pending.selected);
         }
         // Close progress notification if all relevant operations are finished
         if !self
@@ -2938,6 +3113,15 @@ impl App {
         commands.push(self.refresh_affected_searches(&updated_paths, updated_trash));
 
         Task::batch(commands)
+    }
+
+    fn record_cancelled_transfer(&mut self, id: u64, op: Operation, placed: &[PathBuf]) {
+        if matches!(op, Operation::Copy { .. } | Operation::Move { .. }) {
+            self.cancelled_transfers.insert(
+                id,
+                (op, placed.len(), placed.iter().take(3).cloned().collect()),
+            );
+        }
     }
 
     fn handle_operation_errors(&mut self, errors: Vec<(u64, OperationError)>) -> Task<Message> {
@@ -2980,6 +3164,7 @@ impl App {
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
                 self.progress_operations.remove(&id);
                 if controller.is_cancelled() {
+                    self.record_cancelled_transfer(id, op, &err.selection.selected);
                     #[cfg(feature = "a11y")]
                     tasks.push(
                         self.operation_announcement
@@ -3838,6 +4023,23 @@ impl App {
             let mut section = widget::settings::section().title(fl!("pending"));
             for (id, (op, controller)) in self.pending_operations.iter().rev() {
                 let progress = controller.progress();
+                let waiting = self.dialog_pages.waiting_for_conflict(*id);
+                if waiting {
+                    section =
+                        section.add(
+                            widget::column::with_children([
+                                widget::text::body(op.pending_text_with_progress(fl!(
+                                    "operation-waiting-for-conflict"
+                                )))
+                                .into(),
+                                widget::button::standard(fl!("cancel"))
+                                    .on_press(Message::PendingCancel(*id))
+                                    .into(),
+                            ])
+                            .spacing(theme::spacing().space_xxs),
+                        );
+                    continue;
+                }
                 section = section.add(widget::column::with_children([
                     widget::row::with_children([
                         widget::determinate_linear(progress)
@@ -3900,6 +4102,26 @@ impl App {
             let mut section = widget::settings::section().title(fl!("complete"));
             for op in self.complete_operations.values().rev() {
                 section = section.add(widget::text::body(op.completed_text()));
+            }
+            children.push(section.into());
+        }
+
+        if !self.cancelled_transfers.is_empty() {
+            let mut section = widget::settings::section().title(fl!("cancelled"));
+            for (op, count, examples) in self.cancelled_transfers.values().rev() {
+                let mut summary = widget::column::with_children([
+                    widget::text::body(op.pending_text_with_progress(fl!("cancelled"))).into(),
+                    widget::text::body(if *count == 0 {
+                        fl!("transfer-cancelled-no-confirmed-output")
+                    } else {
+                        fl!("transfer-cancelled-placed", count = count.to_owned())
+                    })
+                    .into(),
+                ]);
+                for path in examples {
+                    summary = summary.push(widget::text::body(path.to_string_lossy().into_owned()));
+                }
+                section = section.add(summary.spacing(theme::spacing().space_xxs));
             }
             children.push(section.into());
         }
@@ -4281,10 +4503,12 @@ impl Application for App {
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             overlap: FxHashMap::default(),
             pending_operation_id: 0,
+            compact_details_close_id: widget::Id::unique(),
             pending_operations: BTreeMap::new(),
             progress_operations: BTreeSet::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
+            cancelled_transfers: BTreeMap::new(),
             #[cfg(feature = "a11y")]
             operation_announcement: OperationAnnouncement::new(),
             search_id: widget::Id::new("File Search"),
@@ -4706,11 +4930,19 @@ impl Application for App {
         }
 
         // Close gallery mode if open
-        if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
-            && tab.gallery
+        if self
+            .tab_model
+            .data::<Tab>(entity)
+            .is_some_and(|tab| tab.gallery)
         {
-            tab.close_gallery();
-            return Task::none();
+            return self.update(Message::TabMessage(
+                Some(entity),
+                tab::Message::Gallery(false),
+            ));
+        }
+
+        if self.uses_compact_details() {
+            return self.update(Message::CloseCompactDetails);
         }
 
         if self.search_get().is_some() {
@@ -5717,14 +5949,36 @@ impl Application for App {
                 let in_surface_ids = false;
                 if self.core.main_window_id() == Some(window_id) || in_surface_ids {
                     let entity = self.tab_model.active();
+                    if self.dialog_pages.front().is_some() {
+                        return Task::none();
+                    }
+                    let inspection_open = self.uses_compact_details()
+                        || self
+                            .tab_model
+                            .active_data::<Tab>()
+                            .is_some_and(|tab| tab.gallery);
                     for (key_bind, action) in &self.key_binds {
                         if key_bind.matches(modifiers, &key, Some(&physical_key)) {
+                            if inspection_open
+                                && !matches!(
+                                    action,
+                                    Action::Preview
+                                        | Action::Gallery
+                                        | Action::ItemUp
+                                        | Action::ItemDown
+                                        | Action::ItemLeft
+                                        | Action::ItemRight
+                                )
+                            {
+                                return Task::none();
+                            }
                             return self.update(action.message(Some(entity)));
                         }
                     }
 
                     // Uncaptured keys with only shift modifiers go to the search or location box
-                    if matches!(self.mode, Mode::App)
+                    if !inspection_open
+                        && matches!(self.mode, Mode::App)
                         && !modifiers.logo()
                         && !modifiers.control()
                         && !modifiers.alt()
@@ -6150,6 +6404,26 @@ impl Application for App {
                         .map(|parent| self.open_tab(Location::Path(parent), true, Some(vec![path])))
                 }));
             }
+            Message::OpenContainingFolder(entity) => {
+                if self.dialog_pages.front().is_none()
+                    && !self.uses_compact_details()
+                    && let Some(tab) = self.resolved_tab(entity)
+                    && !tab.gallery
+                    && tab.search_status().is_some()
+                    && tab.selected_local_parent().is_some()
+                {
+                    return self.update(Message::OpenItemLocation(Some(entity)));
+                }
+            }
+            Message::CloseCompactDetails => {
+                if self.uses_compact_details() && self.dialog_pages.front().is_none() {
+                    self.set_show_context(false);
+                    return Task::batch([
+                        self.focus_active_file(),
+                        cosmic::task::message(Message::SetShowDetails(false)),
+                    ]);
+                }
+            }
             Message::OpenWithBrowse => match self.dialog_pages.pop_front() {
                 Some((
                     DialogPage::OpenWith {
@@ -6484,6 +6758,7 @@ impl Application for App {
                 if let Some((_, controller)) = self.pending_operations.get(&id) {
                     controller.cancel();
                     self.progress_operations.remove(&id);
+                    return self.dialog_pages.discard_conflicts(Some(id));
                 }
             }
             Message::PendingCancelAll => {
@@ -6491,6 +6766,7 @@ impl Application for App {
                     controller.cancel();
                     self.progress_operations.remove(id);
                 }
+                return self.dialog_pages.discard_conflicts(None);
             }
             #[cfg(feature = "a11y")]
             Message::AnnounceOperations => {
@@ -6543,10 +6819,20 @@ impl Application for App {
             Message::Preview(entity_opt) => {
                 match self.mode {
                     Mode::App => {
-                        let show_details = !self.config.show_details;
+                        let was_compact = self.uses_compact_details();
+                        let show_details = !self.core.window.show_context
+                            || !matches!(self.context_page, ContextPage::Preview(..));
                         self.context_page = ContextPage::Preview(None, PreviewKind::Selected);
-                        self.core.window.show_context = show_details;
-                        return cosmic::task::message(Message::SetShowDetails(show_details));
+                        self.set_show_context(show_details);
+                        let focus = if was_compact && !show_details {
+                            self.focus_active_file()
+                        } else {
+                            self.focus_compact_details()
+                        };
+                        return Task::batch([
+                            focus,
+                            cosmic::task::message(Message::SetShowDetails(show_details)),
+                        ]);
                     }
                     Mode::Desktop => {
                         let preview_kind = {
@@ -6652,20 +6938,31 @@ impl Application for App {
                     }
                 }
             }
-            Message::ReplaceResult(replace_result) => {
-                if let Some((dialog_page, task)) = self.dialog_pages.pop_front() {
-                    match dialog_page {
-                        DialogPage::Replace { tx, .. } => {
-                            return Task::future(async move {
-                                let _ = tx.send(replace_result).await;
-                                cosmic::action::none()
-                            });
-                        }
-                        other => {
-                            log::warn!("tried to send replace result to the wrong dialog");
-                            return Task::batch([task, self.dialog_pages.push_front(other)]);
-                        }
-                    }
+            Message::ReplaceScope(request, apply) => {
+                if let Some(DialogPage::Replace {
+                    request_id,
+                    can_apply_to_remaining: true,
+                    apply_to_all,
+                    ..
+                }) = self.dialog_pages.front_mut()
+                    && *request_id == request
+                {
+                    *apply_to_all = apply;
+                }
+            }
+            Message::ReplaceResult(request, replace_result) => {
+                if matches!(self.dialog_pages.front(),
+                    Some(DialogPage::Replace { request_id, .. }) if *request_id == request)
+                    && let Some((DialogPage::Replace { tx, .. }, task)) =
+                        self.dialog_pages.pop_front()
+                {
+                    return Task::batch([
+                        task,
+                        Task::future(async move {
+                            let _ = tx.send(replace_result).await;
+                            cosmic::action::none()
+                        }),
+                    ]);
                 }
             }
             Message::RestoreFromTrash(entity_opt) => {
@@ -7019,6 +7316,7 @@ impl Application for App {
                         tab::Command::Preview(kind) => {
                             self.context_page = ContextPage::Preview(Some(entity), kind);
                             self.set_show_context(true);
+                            commands.push(self.focus_compact_details());
                         }
                         tab::Command::SetOpenWith(mime, id) => {
                             //TODO: this will block for a few ms, run in background?
@@ -7880,7 +8178,15 @@ impl Application for App {
             },
             Message::Size(window_id, size) => {
                 if self.core.main_window_id() == Some(window_id) {
+                    let was_compact = self.uses_compact_details();
                     self.size = Some(size);
+                    if was_compact != self.uses_compact_details() {
+                        return if was_compact && self.dialog_pages.front().is_none() {
+                            self.focus_active_file()
+                        } else {
+                            self.focus_compact_details()
+                        };
+                    }
                 } else {
                     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
                     self.layer_sizes.insert(window_id, size);
@@ -7956,7 +8262,7 @@ impl Application for App {
     }
 
     fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
-        if !self.core.window.show_context {
+        if !self.core.window.show_context || self.uses_compact_details() {
             return None;
         }
 
@@ -8029,17 +8335,52 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        //TODO: should gallery view just be a dialog?
-        let entity = self.tab_model.active();
-        if let Some(tab) = self.tab_model.data::<Tab>(entity)
-            && tab.gallery
-        {
-            return Some(
-                tab.gallery_view()
-                    .map(move |x| Message::TabMessage(Some(entity), x)),
-            );
-        }
-        let dialog_page = self.dialog_pages.front()?;
+        let Some(dialog_page) = self.dialog_pages.front() else {
+            let entity = self.tab_model.active();
+            if let Some(tab) = self.tab_model.data::<Tab>(entity)
+                && tab.gallery
+            {
+                return Some(
+                    tab.gallery_view()
+                        .map(move |message| Message::TabMessage(Some(entity), message)),
+                );
+            }
+            if self.uses_compact_details()
+                && let ContextPage::Preview(entity_opt, kind) = &self.context_page
+            {
+                let entity = entity_opt.unwrap_or(entity);
+                let content = self
+                    .preview(entity_opt, kind, true)
+                    .map(move |message| Message::TabMessage(Some(entity), message));
+                let mut details = widget::dialog()
+                    .title(fl!("details"))
+                    .width(Length::Fill)
+                    .max_width(680.0);
+                if matches!(kind, PreviewKind::Selected)
+                    && let Some(tab) = self.resolved_tab(entity)
+                {
+                    let mut selected = tab.selected_items();
+                    if let (Some(item), None) = (selected.next(), selected.next()) {
+                        details =
+                            details
+                                .control(item.preview_actions().map(move |message| {
+                                    Message::TabMessage(Some(entity), message)
+                                }));
+                    }
+                }
+                return Some(
+                    details
+                        .control(widget::scrollable(content).height(Length::Fill))
+                        .primary_action(
+                            widget::button::standard(fl!("close-details"))
+                                .id(self.compact_details_close_id.clone())
+                                .on_press(Message::CloseCompactDetails),
+                        )
+                        .into(),
+                );
+            }
+            return None;
+        };
 
         let cosmic_theme::Spacing {
             space_xxs, space_s, ..
@@ -8844,15 +9185,16 @@ impl Application for App {
                     )
             }
             DialogPage::Replace {
+                request_id,
                 from,
                 to,
-                multiple,
+                can_apply_to_remaining,
                 apply_to_all,
-                conflict_count,
                 can_replace,
-                tx,
+                ..
             } => {
                 let military_time = self.config.tab.military_time;
+                let respond = |result| Message::ReplaceResult(request_id.clone(), result);
                 let dialog = widget::dialog()
                     .title(fl!("replace-title", filename = to.name.as_str()))
                     .body(if *can_replace {
@@ -8868,59 +9210,33 @@ impl Application for App {
                         from.replace_view(fl!("replace-with"), military_time)
                             .map(|x| Message::TabMessage(None, x)),
                     )
-                    .primary_action(
-                        widget::button::suggested(fl!("replace"))
-                            .on_press_maybe(can_replace.then_some(Message::ReplaceResult(
-                                ReplaceResult::Replace(*apply_to_all),
-                            )))
-                            .id(REPLACE_BUTTON_ID.clone()),
+                    .primary_action(widget::button::destructive(fl!("replace")).on_press_maybe(
+                        can_replace.then(|| respond(ReplaceResult::Replace(*apply_to_all))),
+                    ))
+                    .secondary_action(
+                        widget::button::standard(fl!("skip"))
+                            .on_press(respond(ReplaceResult::Skip(*apply_to_all))),
+                    )
+                    .tertiary_action(
+                        widget::row::with_children([
+                            widget::button::text(fl!("cancel"))
+                                .id(request_id.clone())
+                                .on_press(respond(ReplaceResult::Cancel))
+                                .into(),
+                            widget::button::text(fl!("keep-both"))
+                                .on_press(respond(ReplaceResult::KeepBoth))
+                                .into(),
+                        ])
+                        .spacing(theme::spacing().space_xxs),
                     );
-                if *multiple {
-                    dialog
-                        .control(
-                            widget::checkbox(*apply_to_all)
-                                .label(fl!(
-                                    "apply-replace-or-skip-to-all",
-                                    count = conflict_count.to_string()
-                                ))
-                                .on_toggle(|apply_to_all| {
-                                    Message::DialogUpdate(DialogPage::Replace {
-                                        from: from.clone(),
-                                        to: to.clone(),
-                                        multiple: *multiple,
-                                        apply_to_all,
-                                        conflict_count: *conflict_count,
-                                        can_replace: *can_replace,
-                                        tx: tx.clone(),
-                                    })
-                                }),
-                        )
-                        .secondary_action(
-                            widget::button::standard(fl!("skip")).on_press(Message::ReplaceResult(
-                                ReplaceResult::Skip(*apply_to_all),
-                            )),
-                        )
-                        .tertiary_action(
-                            widget::row::with_children([
-                                widget::button::text(fl!("cancel"))
-                                    .on_press(Message::ReplaceResult(ReplaceResult::Cancel))
-                                    .into(),
-                                widget::button::text(fl!("keep-both"))
-                                    .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth))
-                                    .into(),
-                            ])
-                            .spacing(theme::spacing().space_xxs),
-                        )
+                if *can_apply_to_remaining {
+                    dialog.control(
+                        widget::checkbox(*apply_to_all)
+                            .label(fl!("apply-conflict-choice-to-remaining"))
+                            .on_toggle(|apply| Message::ReplaceScope(request_id.clone(), apply)),
+                    )
                 } else {
                     dialog
-                        .secondary_action(
-                            widget::button::standard(fl!("cancel"))
-                                .on_press(Message::ReplaceResult(ReplaceResult::Cancel)),
-                        )
-                        .tertiary_action(
-                            widget::button::text(fl!("keep-both"))
-                                .on_press(Message::ReplaceResult(ReplaceResult::KeepBoth)),
-                        )
                 }
             }
             DialogPage::SetExecutableAndLaunch { path } => {
@@ -8996,21 +9312,28 @@ impl Application for App {
         let mut title = String::new();
         let mut total_progress = 0.0;
         let mut count = 0;
+        let mut waiting = 0;
         let mut all_paused = true;
-        for (op, controller) in self.pending_operations.values() {
-            if !controller.is_paused() {
-                all_paused = false;
+        for id in &self.progress_operations {
+            let Some((op, controller)) = self.pending_operations.get(id) else {
+                continue;
+            };
+            if self.dialog_pages.waiting_for_conflict(*id) {
+                waiting += 1;
+                continue;
             }
-            if op.show_progress_notification() {
-                let progress = controller.progress();
-                if title.is_empty() {
-                    title = op.pending_text(progress, controller.state());
-                }
-                total_progress += progress;
-                count += 1;
+            all_paused &= controller.is_paused();
+            let progress = controller.progress();
+            if title.is_empty() {
+                title = op.pending_text(progress, controller.state());
             }
+            total_progress += progress;
+            count += 1;
         }
         let running = count;
+        if running == 0 && waiting == 0 {
+            return None;
+        }
         // Adjust the progress bar so it does not jump around when operations finish
         for id in &self.progress_operations {
             if self.complete_operations.contains_key(id) {
@@ -9019,7 +9342,7 @@ impl Application for App {
             }
         }
         let finished = count - running;
-        total_progress /= count as f32;
+        total_progress /= count.max(1) as f32;
         if running >= 1 && (running > 1 || finished > 0) {
             if finished > 0 {
                 title = fl!(
@@ -9043,7 +9366,9 @@ impl Application for App {
             .width(Length::Fill)
             .girth(progress_bar_height);
 
-        let container = widget::layer_container(widget::column::with_children([
+        let progress_row = if running == 0 {
+            widget::row::with_capacity(2).push(widget::space::horizontal())
+        } else {
             widget::row::with_children([
                 progress_bar.into(),
                 if all_paused {
@@ -9065,33 +9390,44 @@ impl Application for App {
                     )
                     .into()
                 },
-                widget::tooltip(
-                    widget::button::icon(icon::from_name("window-close-symbolic"))
-                        .on_press(Message::PendingCancelAll)
-                        .padding(8),
-                    widget::text::body(fl!("cancel")),
-                    widget::tooltip::Position::Top,
-                )
+            ])
+        }
+        .push(widget::tooltip(
+            widget::button::icon(icon::from_name("window-close-symbolic"))
+                .on_press(Message::PendingCancelAll)
+                .padding(8),
+            widget::text::body(fl!("cancel")),
+            widget::tooltip::Position::Top,
+        ))
+        .align_y(Alignment::Center);
+        let mut content = widget::column::with_capacity(5).push(progress_row);
+        if running > 0 {
+            content = content.push(widget::text::body(title));
+        }
+        if waiting > 0 {
+            content = content.push(widget::text::body(fl!(
+                "operations-waiting-for-conflict",
+                count = waiting
+            )));
+        }
+        let container = widget::layer_container(
+            content.extend([
+                widget::space::vertical().height(space_s).into(),
+                widget::row::with_children([
+                    widget::button::link(fl!("details"))
+                        .on_press(Message::ToggleContextPage(ContextPage::EditHistory))
+                        .padding(0)
+                        .trailing_icon(true)
+                        .into(),
+                    widget::space::horizontal().into(),
+                    widget::button::standard(fl!("dismiss"))
+                        .on_press(Message::PendingDismiss)
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
                 .into(),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
-            widget::text::body(title).into(),
-            widget::space::vertical().height(space_s).into(),
-            widget::row::with_children([
-                widget::button::link(fl!("details"))
-                    .on_press(Message::ToggleContextPage(ContextPage::EditHistory))
-                    .padding(0)
-                    .trailing_icon(true)
-                    .into(),
-                widget::space::horizontal().into(),
-                widget::button::standard(fl!("dismiss"))
-                    .on_press(Message::PendingDismiss)
-                    .into(),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
-        ]))
+            ]),
+        )
         .padding([8, space_xs])
         .layer(cosmic_theme::Layer::Primary);
 
@@ -9242,7 +9578,12 @@ impl Application for App {
 
         let active = self.tab_model.active();
         if let Some(panes) = self.split_panes {
-            let pane_button = |label, entity| {
+            let pane_button = |label: String, entity| {
+                let label = if entity == active {
+                    fl!("active-pane", pane = label)
+                } else {
+                    label
+                };
                 widget::button::text(label)
                     .class(if entity == active {
                         theme::Button::Suggested
@@ -9264,7 +9605,12 @@ impl Application for App {
                 .spacing(space_xxs),
             );
             if let Some(destination) = panes.other(active) {
-                let can_transfer = self.selected_paths(Some(active)).next().is_some()
+                let selected = self.tab_model.active_data::<Tab>().map_or(0, |tab| {
+                    tab.selected_items()
+                        .filter(|item| item.path_opt().is_some())
+                        .count()
+                });
+                let can_transfer = selected > 0
                     && self.resolved_tab(destination).is_some_and(|tab| {
                         tab.items_opt().is_some() && matches!(tab.location, Location::Path(_))
                     });
@@ -9283,14 +9629,29 @@ impl Application for App {
                         widget::button::text(fl!("move-to-other-pane"))
                             .on_press_maybe(transfer(true))
                             .into(),
+                        widget::text::caption(fl!("pane-items-selected", count = selected))
+                            .width(Length::Fill)
+                            .into(),
                     ])
+                    .align_y(Alignment::Center)
                     .padding([0, space_s])
                     .spacing(space_xxs),
                 );
             }
             tab_column = tab_column.push(self.split_content(panes));
+        } else if self
+            .tab_model
+            .data::<Tab>(active)
+            .is_some_and(|tab| tab.search_status().is_some())
+        {
+            let pane = move |size: Size| self.pane_contents(active, Some(size.width));
+            #[cfg(feature = "a11y")]
+            let contents = crate::accessible_responsive::responsive(pane);
+            #[cfg(not(feature = "a11y"))]
+            let contents: Element<'_, Message> = widget::responsive(pane).into();
+            tab_column = tab_column.push(contents);
         } else {
-            tab_column = tab_column.push(self.pane_contents(active));
+            tab_column = tab_column.push(self.pane_contents(active, None));
         }
 
         #[cfg(feature = "a11y")]

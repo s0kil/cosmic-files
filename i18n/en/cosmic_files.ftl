@@ -13,6 +13,53 @@ recents = Recents
 undo = Undo
 today = Today
 
+# Filename search
+search-input = Search filenames
+save-search = Save search
+run-saved-search = Run saved search
+edit-saved-search = Edit saved search
+remove-saved-search = Remove saved search
+saved-search-folder = Folder path
+saved-search-unreadable = Unreadable saved search
+saved-search-update-failed = Could not update the saved search.
+saved-search-folder-unavailable = The folder for “{ $name }” is unavailable. Edit the saved search to choose a folder.
+search-by-name-in = Filename search in { $location }
+search-folder-and-subfolders = Folder and subfolders
+search-current-folder-only = Current folder only
+search-traversal-limit = Search stays on this filesystem and skips folder symlinks.
+search-relevance = Relevance
+search-name-order = Name (A–Z)
+search-modified-order = Modified (newest first)
+search-any-kind = Any kind
+search-folder-kind = Folder
+search-any-date = Any modification date
+search-last-24-hours = Last 24 hours
+search-last-7-days = Last 7 days
+search-last-30-days = Last 30 days
+search-enter-filename = Enter a filename or part of a filename.
+search-running-announcement = Searching filenames
+search-running = Searching… { $shown } shown, { $matched } found so far.
+search-complete = Showing { $shown } of { $matched } matches.
+search-partial = Some entries could not be searched. Showing { $shown } of at least { $matched } matches.
+search-stopped = Search stopped. { $shown } shown, { $matched } found before stopping.
+search-inaccessible = You don’t have permission to search this location.
+search-unavailable = This search location is unavailable.
+search-stop = Stop
+search-more = More matches
+search-page = Page { $page }
+search-close = Close search
+search-unsupported = Filename search is unavailable for this location.
+search-index-rebuilding = Direct scan · Preparing the experimental local filename index
+search-index-built = Direct scan · Local filename index prepared
+search-index-provenance = Local filename index · { $entries } entries · Snapshot rebuilt { $age } s ago
+search-index-degraded = Local filename index unavailable · Used direct scan
+search-direct-retry = Search directly
+
+# Current-folder filter
+folder-filter = Filter
+folder-filter-input = Filter this folder
+folder-filter-empty = No matching items in this folder.
+
 # Desktop view options
 desktop-view-options = Desktop view options...
 show-on-desktop = Show on Desktop
@@ -24,6 +71,12 @@ icon-size = Icon size
 grid-spacing = Grid spacing
 
 # List view
+list-density = List density
+list-density-comfortable = Comfortable
+list-density-compact = Compact
+search-parent-root = Current folder
+sort-column-ascending = { $column }, ascending
+sort-column-descending = { $column }, descending
 name = Name
 modified = Modified
 trashed-on = Trashed
@@ -88,7 +141,7 @@ open-file = Open file
 open-folder = Open folder
 open-in-new-tab = Open in new tab
 open-in-new-window = Open in new window
-open-item-location = Open item location
+open-item-location = Reveal in Parent
 open-multiple-files = Open multiple files
 open-multiple-folders = Open multiple folders
 save = Save
@@ -129,6 +182,7 @@ replace-warning-operation = Do you want to replace it? Replacing it will overwri
 original-file = Original file
 replace-with = Replace with
 apply-to-all = Apply to all
+apply-replace-or-skip-to-all = Apply Replace or Skip to all ({ $count })
 keep-both = Keep both
 skip = Skip
 
@@ -331,6 +385,10 @@ type-to-search-select = Selects the first matching file or folder
 
 # Context menu
 add-to-sidebar = Add to sidebar
+pin-item-location = Pin item location
+pin-item-locations = Pin item locations
+pin-containing-folder = Pin containing folder
+pin-folder = Pin folder
 clear-recents-history = Clear Recents history
 compress = Compress...
 copy-to = Copy to...
@@ -365,6 +423,22 @@ new-window = New window
 reload-folder = Reload folder
 rename = Rename...
 close-tab = Close tab
+reopen-closed-tab = Reopen closed tab
+tab-location-unavailable = Could not open “{ $location }”.
+restore-workspace = Restore saved tabs
+clear-workspace = Clear saved tabs
+workspace-restore-on-launch = Restore saved tabs when launching Files
+workspace-none-saved = No saved tabs are available.
+workspace-cleared = Saved tabs cleared.
+workspace-clear-failed = Could not clear saved tabs.
+split-view = Split view
+close-split-view = Close split view
+left-pane = Left pane
+right-pane = Right pane
+swap-panes = Swap panes
+copy-to-other-pane = Copy to other pane
+move-to-other-pane = Move to other pane
+search-result-accessible-label = { $name }, in { $folder }
 quit = Quit
 
 ## Edit
@@ -396,3 +470,20 @@ sort-newest-first = Newest first
 sort-oldest-first = Oldest first
 sort-smallest-to-largest = Smallest to largest
 sort-largest-to-smallest = Largest to smallest
+
+operation-source-changed = This item changed since it was selected. Select it again and retry.
+operation-destination-is-inside-source = Cannot place “{ $source }” inside itself at “{ $destination }”.
+pane-copy-confirm-title = Copy to the other pane?
+pane-move-confirm-title = Move to the other pane?
+pane-transfer-details = { $selection } from { $source } to { $destination }
+pane-destination-unavailable = The destination in the other pane is unavailable.
+pane-source-unavailable = Some selected items could not be verified. Select them again to transfer them.
+
+failed-operation-title = Failed operation
+failed-operations-title = Failed operations
+operation-copy-target = Copy { $selection } to { $destination }
+operation-move-target = Move { $selection } to { $destination }
+operation-trash-target = Move { $selection } to Trash
+operation-delete-target = Permanently delete { $selection }
+
+operation-destination-unverified = The destination could not be verified. The source is still in place.

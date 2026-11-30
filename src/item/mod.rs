@@ -339,13 +339,18 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
             None
         },
         dir_size,
-        state: ItemState::default(),
+        state: ItemState {
+            allow_automatic_preview: !remote,
+            ..ItemState::default()
+        },
     }
 }
 
 pub fn item_from_search_item(search_item: SearchItem, sizes: IconSizes) -> Item {
     match search_item {
-        SearchItem::Path(path, name, metadata) => item_from_entry(path, name, metadata, sizes),
+        SearchItem::Path(path, name, metadata) => {
+            item_from_entry_inner(path, name, metadata, None, sizes)
+        }
         SearchItem::Trash(entry, size) => item_from_trash_entry(entry, size, sizes),
     }
 }
@@ -354,6 +359,26 @@ pub fn item_from_entry(
     path: PathBuf,
     name: String,
     metadata: fs::Metadata,
+    sizes: IconSizes,
+) -> Item {
+    item_from_entry_inner(path, name, metadata, None, sizes)
+}
+
+pub(crate) fn item_from_symlink_entry(
+    path: PathBuf,
+    name: String,
+    metadata: fs::Metadata,
+    link_metadata: fs::Metadata,
+    sizes: IconSizes,
+) -> Item {
+    item_from_entry_inner(path, name, metadata, Some(Box::new(link_metadata)), sizes)
+}
+
+fn item_from_entry_inner(
+    path: PathBuf,
+    name: String,
+    metadata: fs::Metadata,
+    link_metadata: Option<Box<fs::Metadata>>,
     sizes: IconSizes,
 ) -> Item {
     let mut is_desktop = false;
@@ -414,20 +439,11 @@ pub fn item_from_entry(
             }
         };
 
-    let mut children_opt = None;
-    let mut dir_size = DirSize::NotDirectory;
-    if metadata.is_dir() && !remote {
-        dir_size = DirSize::Calculating(Controller::default());
-        //TODO: calculate children in the background (and make it cancellable?)
-        match fs::read_dir(&path) {
-            Ok(entries) => {
-                children_opt = Some(entries.count());
-            }
-            Err(err) => {
-                log::warn!("failed to read directory {}: {}", path.display(), err);
-            }
-        }
-    }
+    let dir_size = if metadata.is_dir() && !remote {
+        DirSize::Calculating(Controller::default())
+    } else {
+        DirSize::NotDirectory
+    };
 
     let display_name = display_name_for_file(&path, &name, is_gvfs, is_desktop);
 
@@ -437,7 +453,8 @@ pub fn item_from_entry(
         is_mount_point: false,
         metadata: ItemMetadata::Path {
             metadata,
-            children_opt,
+            link_metadata,
+            children_opt: None,
         },
         hidden,
         location_opt: Some(Location::Path(path)),
@@ -448,7 +465,10 @@ pub fn item_from_entry(
         icon_handle_list_condensed,
         thumbnail_opt: remote.then_some(ItemThumbnail::NotImage),
         dir_size,
-        state: ItemState::default(),
+        state: ItemState {
+            allow_automatic_preview: !remote,
+            ..ItemState::default()
+        },
     }
 }
 
@@ -504,6 +524,22 @@ pub struct Item {
 }
 
 impl Item {
+    pub(crate) fn reset_automatic_preview(&mut self, sizes: IconSizes) {
+        if !self.state.allow_automatic_preview || self.metadata.is_dir() {
+            return;
+        }
+        if matches!(
+            self.thumbnail_opt,
+            Some(ItemThumbnail::Image(..) | ItemThumbnail::Svg(..))
+        ) {
+            self.icon_handle_grid = mime_icon(self.mime.clone(), sizes.grid());
+            self.icon_handle_list = mime_icon(self.mime.clone(), sizes.list());
+            self.icon_handle_list_condensed = mime_icon(self.mime.clone(), sizes.list_condensed());
+        }
+        self.thumbnail_opt = None;
+        self.image_dimensions = None;
+    }
+
     pub(crate) fn display_name(name: &str) -> String {
         // In order to wrap at periods and underscores, add a zero width space after each one
         name.replace('.', ".\u{200B}").replace('_', "_\u{200B}")
@@ -856,6 +892,7 @@ impl Item {
         if let ItemMetadata::Path {
             metadata,
             children_opt,
+            ..
         } = &self.metadata
         {
             if metadata.is_dir() {

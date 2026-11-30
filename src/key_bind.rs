@@ -62,6 +62,10 @@ pub fn key_binds(mode: &tab::Mode) -> HashMap<KeyBind, Action> {
         bind!([Ctrl], Key::Character(",".into()), Settings);
         bind!([Ctrl], Key::Character("w".into()), TabClose);
         bind!([Ctrl], Key::Character("t".into()), TabNew);
+        bind!([Ctrl, Shift], Key::Character("t".into()), TabReopen);
+        bind!([], Key::Named(Named::F3), SplitToggle);
+        bind!([], Key::Named(Named::F6), FocusOtherPane);
+        bind!([Shift], Key::Named(Named::F6), SwapPanes);
         bind!([Ctrl], Key::Named(Named::Tab), TabNext);
         bind!([Ctrl, Shift], Key::Named(Named::Tab), TabPrev);
         bind!([Ctrl], Key::Character("q".into()), WindowClose);
@@ -88,6 +92,8 @@ pub fn key_binds(mode: &tab::Mode) -> HashMap<KeyBind, Action> {
         bind!([], Key::Named(Named::Backspace), HistoryPrevious);
         bind!([Alt], Key::Named(Named::ArrowUp), LocationUp);
         bind!([Ctrl], Key::Character("f".into()), SearchActivate);
+        bind!([Ctrl], Key::Character("i".into()), FolderFilter);
+        bind!([Ctrl, Shift], Key::Named(Named::Enter), OpenItemLocation);
     }
 
     key_binds

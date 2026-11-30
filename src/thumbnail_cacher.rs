@@ -8,14 +8,68 @@ use std::io::{self, BufReader, BufWriter};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use url::Url;
+
+/// The version of a regular source file used to produce a preview.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PreviewRevision {
+    modified: Option<SystemTime>,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl PreviewRevision {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            modified: metadata.modified().ok(),
+            size: metadata.len(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Ok(Self::from_metadata(&metadata))
+    }
+
+    fn mtime(self) -> io::Result<std::time::Duration> {
+        self.modified
+            .ok_or_else(|| io::Error::other("source modification time is unavailable"))
+            .map(|time| time.duration_since(UNIX_EPOCH).unwrap_or_default())
+    }
+
+    fn cache_key(self) -> io::Result<String> {
+        let time = self.mtime()?;
+        let key = format!("{}:{}:{}", time.as_secs(), time.subsec_nanos(), self.size);
+        #[cfg(unix)]
+        let key = {
+            let (device, inode, seconds, nanos) = self.identity;
+            format!("{key}:{device}:{inode}:{seconds}:{nanos}")
+        };
+        Ok(key)
+    }
+}
 
 /// Implements thumbnail caching based on the freedesktop.org Thumbnail Managing Standard.
 /// <https://specifications.freedesktop.org/thumbnail-spec/latest>/
 pub struct ThumbnailCacher {
     file_path: PathBuf,
+    source: PreviewRevision,
     file_uri: String,
     thumbnail_dir: PathBuf,
     thumbnail_path: PathBuf,
@@ -25,6 +79,7 @@ pub struct ThumbnailCacher {
 
 impl ThumbnailCacher {
     pub fn new(file_path: &Path, thumbnail_size: ThumbnailSize) -> Result<Self, String> {
+        let source = PreviewRevision::read(file_path).map_err(|error| error.to_string())?;
         let file_uri = thumbnail_uri(file_path)
             .map_err(|err| format!("failed to create URI for {}: {}", file_path.display(), err))?;
         let cache_base_dir = THUMBNAIL_CACHE_BASE_DIR
@@ -51,6 +106,7 @@ impl ThumbnailCacher {
 
         Ok(Self {
             file_path: file_path.to_path_buf(),
+            source,
             file_uri,
             thumbnail_dir,
             thumbnail_path,
@@ -62,10 +118,7 @@ impl ThumbnailCacher {
     pub fn get_cached_thumbnail(&self) -> CachedThumbnail {
         // If the file is already a thumbnail, just use it so we don't generate
         // cached thumbnails of thumbnails.
-        if let (Some(cache_base_dir), Ok(metadata)) = (
-            THUMBNAIL_CACHE_BASE_DIR.as_ref(),
-            std::fs::metadata(&self.file_path),
-        ) && metadata.is_file()
+        if let Some(cache_base_dir) = THUMBNAIL_CACHE_BASE_DIR.as_ref()
             && self.file_path.starts_with(cache_base_dir)
         {
             return CachedThumbnail::Valid((self.file_path.clone(), None));
@@ -95,6 +148,7 @@ impl ThumbnailCacher {
         #[cfg(unix)]
         fs::set_permissions(temp_file.path(), fs::Permissions::from_mode(0o600))?;
         self.update_thumbnail_text_metadata(temp_file.path())?;
+        self.verify_source()?;
         fs::rename(temp_file.path(), &self.thumbnail_path)?;
 
         Ok(&self.thumbnail_path)
@@ -125,19 +179,34 @@ impl ThumbnailCacher {
     }
 
     pub fn create_fail_marker(&self) -> Result<(), Box<dyn Error>> {
-        if let Some(dir) = self.thumbnail_fail_marker_path.parent() {
-            fs::create_dir_all(dir)?;
-            #[cfg(unix)]
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
+        let directory = self
+            .thumbnail_fail_marker_path
+            .parent()
+            .ok_or("missing cache directory")?;
+        fs::create_dir_all(directory)?;
+        #[cfg(unix)]
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
 
-        let file = File::create(&self.thumbnail_fail_marker_path)?;
-        let writer = BufWriter::new(file);
-        let mut encoder = png::Encoder::new(writer, 1, 1);
-        encoder.set_color(png::ColorType::Grayscale);
-        encoder.set_depth(png::BitDepth::One);
-        encoder.write_header()?.write_image_data(&[0])?;
-        self.update_thumbnail_text_metadata(&self.thumbnail_fail_marker_path)
+        let temp = NamedTempFile::new_in(directory)?;
+        {
+            let writer = BufWriter::new(temp.reopen()?);
+            let mut encoder = png::Encoder::new(writer, 1, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::One);
+            encoder.write_header()?.write_image_data(&[0])?;
+        }
+        self.update_thumbnail_text_metadata(temp.path())?;
+        self.verify_source()?;
+        temp.persist(&self.thumbnail_fail_marker_path)?;
+        Ok(())
+    }
+
+    fn verify_source(&self) -> io::Result<()> {
+        if PreviewRevision::read(&self.file_path)? == self.source {
+            Ok(())
+        } else {
+            Err(io::Error::other("preview source changed during generation"))
+        }
     }
 
     fn update_thumbnail_text_metadata(&self, path: &Path) -> Result<(), Box<dyn Error>> {
@@ -179,15 +248,15 @@ impl ThumbnailCacher {
 
         text_chunks.insert("Software".to_string(), "COSMIC Files".to_string());
         text_chunks.insert("Thumb::URI".to_string(), self.file_uri.clone());
-        let metadata = std::fs::metadata(&self.file_path)?;
-        let size = metadata.len();
-        text_chunks.insert("Thumb::Size".to_string(), size.to_string());
-        let mtime = metadata
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        text_chunks.insert("Thumb::MTime".to_string(), mtime.to_string());
+        text_chunks.insert("Thumb::Size".to_string(), self.source.size.to_string());
+        text_chunks.insert(
+            "Thumb::MTime".to_string(),
+            self.source.mtime()?.as_secs().to_string(),
+        );
+        text_chunks.insert(
+            "Cosmic::SourceRevision".to_string(),
+            self.source.cache_key()?,
+        );
 
         for (keyword, text) in text_chunks {
             encoder.add_text_chunk(keyword, text)?;
@@ -232,17 +301,13 @@ impl ThumbnailCacher {
             return false;
         }
 
-        let metadata = match std::fs::metadata(&self.file_path) {
-            Ok(m) => m,
-            Err(err) => {
-                log::warn!(
-                    "failed to get metatdata of {}: {}",
-                    self.file_path.display(),
-                    err
-                );
-                return false;
-            }
-        };
+        if let Some(revision) = texts
+            .iter()
+            .find(|text| text.keyword == "Cosmic::SourceRevision")
+            && self.source.cache_key().ok().as_ref() != Some(&revision.text)
+        {
+            return false;
+        }
 
         // Thumb::MTime is required and must match.
         let thumb_mtime = texts
@@ -250,22 +315,10 @@ impl ThumbnailCacher {
             .find(|&text| text.keyword == "Thumb::MTime")
             .map(|t| &t.text);
         if let Some(thumb_mtime) = thumb_mtime {
-            let modified = match metadata.modified() {
-                Ok(m) => m,
-                Err(err) => {
-                    log::warn!(
-                        "failed to get modified from metatdata of {}, {}",
-                        self.file_path.display(),
-                        err
-                    );
-                    return false;
-                }
+            let Ok(mtime) = self.source.mtime() else {
+                return false;
             };
-            let mtime = modified
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                .to_string();
+            let mtime = mtime.as_secs().to_string();
             if *thumb_mtime != mtime {
                 return false;
             }
@@ -279,7 +332,7 @@ impl ThumbnailCacher {
             .find(|&text| text.keyword == "Thumb::Size")
             .map(|t| &t.text);
         if let Some(thumb_size) = thumb_size {
-            let size = metadata.len();
+            let size = self.source.size;
             if *thumb_size != size.to_string() {
                 return false;
             }
@@ -372,3 +425,53 @@ static THUMBNAIL_CACHE_BASE_DIR: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
 
     None
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_preview_detects_same_size_edits_within_one_second() -> Result<(), Box<dyn Error>> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("source.png");
+        let cache_path = temporary.path().join("thumbnail.png");
+        let fail_marker = temporary.path().join("failed.png");
+        let make_cacher = || -> io::Result<ThumbnailCacher> {
+            Ok(ThumbnailCacher {
+                source: PreviewRevision::read(&path)?,
+                file_path: path.clone(),
+                file_uri: thumbnail_uri(&path)?,
+                thumbnail_dir: temporary.path().to_owned(),
+                thumbnail_path: cache_path.clone(),
+                thumbnail_size: ThumbnailSize::from_pixel_size(128),
+                thumbnail_fail_marker_path: fail_marker.clone(),
+            })
+        };
+        let set_time = |nanos| -> io::Result<()> {
+            let time = UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos);
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_times(fs::FileTimes::new().set_modified(time))
+        };
+
+        fs::write(&path, b"abc")?;
+        set_time(100_000_000)?;
+        let original = make_cacher()?;
+        original.update_with_image(DynamicImage::new_rgba8(4, 4))?;
+        assert!(original.is_thumbnail_valid(&cache_path));
+
+        fs::write(&path, b"def")?;
+        set_time(200_000_000)?;
+        let changed = make_cacher()?;
+        assert!(!changed.is_thumbnail_valid(&cache_path));
+        assert!(
+            original
+                .update_with_image(DynamicImage::new_rgba8(4, 4))
+                .is_err()
+        );
+        assert!(original.create_fail_marker().is_err());
+        assert!(!fail_marker.exists());
+        Ok(())
+    }
+}

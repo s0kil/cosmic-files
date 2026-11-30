@@ -15,15 +15,24 @@ use cosmic::iced::core::{
 use cosmic::widget::Id;
 use cosmic::{Element, Renderer, Theme};
 
+#[cfg(feature = "a11y")]
+enum AccessibleContent {
+    Selection { id: Id, selected: bool },
+    Status { id: Id, text: String },
+}
+
 /// Emit messages on mouse events.
 #[allow(missing_debug_implementations)]
 pub struct MouseArea<'a, Message> {
     id: Id,
+    #[cfg(feature = "a11y")]
+    accessible: Option<AccessibleContent>,
     content: Element<'a, Message>,
     on_auto_scroll: Option<Box<dyn OnAutoScroll<'a, Message>>>,
     on_drag: Option<Box<dyn OnDrag<'a, Message>>>,
     on_double_click: Option<Box<dyn OnMouseButton<'a, Message>>>,
     on_press: Option<Box<dyn OnMouseButton<'a, Message>>>,
+    on_pointer_press: Option<Message>,
     on_drag_end: Option<Box<dyn OnMouseButton<'a, Message>>>,
     on_release: Option<Box<dyn OnMouseButton<'a, Message>>>,
     on_resize: Option<Box<dyn OnResize<'a, Message>>>,
@@ -44,6 +53,24 @@ pub struct MouseArea<'a, Message> {
 }
 
 impl<'a, Message> MouseArea<'a, Message> {
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_selection(mut self, id: Id, selected: bool) -> Self {
+        self.accessible = Some(AccessibleContent::Selection { id, selected });
+        self
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_status(mut self, id: Id, text: String) -> Self {
+        self.accessible = Some(AccessibleContent::Status { id, text });
+        self
+    }
+
+    /// Observe a pointer press before the child can capture it.
+    pub fn on_pointer_press(mut self, message: Message) -> Self {
+        self.on_pointer_press = Some(message);
+        self
+    }
+
     /// The message to emit when auto scroll changes.
     #[must_use]
     pub fn on_auto_scroll(mut self, message: impl OnAutoScroll<'a, Message>) -> Self {
@@ -291,12 +318,15 @@ impl<'a, Message> MouseArea<'a, Message> {
     pub fn new(content: impl Into<Element<'a, Message>>) -> Self {
         MouseArea {
             id: Id::unique(),
+            #[cfg(feature = "a11y")]
+            accessible: None,
             content: content.into(),
             on_auto_scroll: None,
             on_drag: None,
             on_drag_end: None,
             on_double_click: None,
             on_press: None,
+            on_pointer_press: None,
             on_release: None,
             on_resize: None,
             on_right_press: None,
@@ -364,6 +394,54 @@ where
             .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        use iced_accessibility::accesskit::{Live, Node, Rect, Role};
+        use iced_accessibility::{A11yId, A11yTree, IdEq};
+
+        if let Some(AccessibleContent::Status { id, text }) = &self.accessible {
+            let Rectangle {
+                x,
+                y,
+                width,
+                height,
+            } = layout.bounds();
+            let mut node = Node::new(Role::Status);
+            node.set_bounds(Rect::new(
+                f64::from(x),
+                f64::from(y),
+                f64::from(x + width),
+                f64::from(y + height),
+            ));
+            node.set_label(text.clone());
+            node.set_live(Live::Polite);
+            node.set_live_atomic();
+            return A11yTree::leaf(node, id.clone());
+        }
+
+        let mut child = self
+            .content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor);
+        if let Some(AccessibleContent::Selection { id, selected }) = &self.accessible {
+            let id = A11yId::from(id.clone());
+            if let Some(row) = child
+                .root_mut()
+                .iter_mut()
+                .find(|row| IdEq::eq(row.id(), &id))
+            {
+                row.node_mut().set_selected(*selected);
+                row.node_mut().clear_disabled();
+            }
+        }
+        child
+    }
+
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -375,6 +453,30 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        #[cfg(feature = "a11y")]
+        if let Some(AccessibleContent::Selection { id, .. }) = &self.accessible
+            && let Event::A11y(target, request) = event
+            && iced_accessibility::IdEq::eq(target, id)
+            && request.action == iced_accessibility::accesskit::Action::Click
+            && let Some(on_press) = &self.on_press
+        {
+            shell.publish(on_press(None));
+            shell.capture_event();
+            return;
+        }
+
+        if let Some(message) = &self.on_pointer_press {
+            let position = match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => cursor.position(),
+                Event::Touch(touch::Event::FingerPressed { position, .. }) => Some(*position),
+                _ => None,
+            };
+            if position
+                .is_some_and(|point| layout.bounds().contains(point) && viewport.contains(point))
+            {
+                shell.publish(message.clone());
+            }
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,

@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 
 use crate::config::IconSizes;
@@ -25,6 +25,10 @@ pub fn parse_hidden_file(path: &PathBuf) -> Box<[String]> {
 }
 
 pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
+    scan_path_checked(tab_path, sizes).unwrap_or_default()
+}
+
+pub(crate) fn scan_path_checked(tab_path: &PathBuf, sizes: IconSizes) -> io::Result<Vec<Item>> {
     let mut items = Vec::new();
     let mut hidden_files = Box::from([]);
     let mut remote_scannable = false;
@@ -110,18 +114,35 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
                             hidden_files = parse_hidden_file(&path);
                         }
 
-                        let metadata = fs::metadata(&path)
-                            .inspect_err(|err| {
-                                log::warn!(
-                                    "failed to read metadata for entry at {}: {}",
-                                    path.display(),
-                                    err
-                                )
-                            })
-                            .ok()?;
+                        let metadata = if trash {
+                            fs::metadata(&path)
+                        } else {
+                            entry.metadata()
+                        }
+                        .inspect_err(|err| {
+                            log::warn!(
+                                "failed to read metadata for entry at {}: {}",
+                                path.display(),
+                                err
+                            )
+                        })
+                        .ok()?;
 
                         if trash {
                             item_from_trash_child(path, name, metadata, sizes)
+                        } else if metadata.file_type().is_symlink() {
+                            let target = fs::metadata(&path)
+                                .inspect_err(|err| {
+                                    log::warn!(
+                                        "failed to read symlink target metadata for {}: {}",
+                                        path.display(),
+                                        err
+                                    )
+                                })
+                                .ok()?;
+                            Some(item::item_from_symlink_entry(
+                                path, name, target, metadata, sizes,
+                            ))
                         } else {
                             Some(item::item_from_entry(path, name, metadata, sizes))
                         }
@@ -130,6 +151,7 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
             }
             Err(err) => {
                 log::warn!("failed to read directory {}: {}", tab_path.display(), err);
+                return Err(err);
             }
         }
     }
@@ -143,5 +165,32 @@ pub fn scan_path(tab_path: &PathBuf, sizes: IconSizes) -> Vec<Item> {
             item.hidden = true;
         }
     }
-    items
+    Ok(items)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scanned_symlink_keeps_leaf_metadata_and_displays_target_kind() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target-directory");
+        let link = root.path().join("link");
+        fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        let items = scan_path_checked(&root.path().to_path_buf(), IconSizes::default())?;
+        let link_item = items
+            .iter()
+            .find(|item| item.path_opt() == Some(&link))
+            .unwrap();
+        assert!(link_item.metadata.is_dir());
+        assert!(
+            link_item
+                .metadata
+                .path_entry_metadata()
+                .is_some_and(|metadata| metadata.file_type().is_symlink())
+        );
+        Ok(())
+    }
 }

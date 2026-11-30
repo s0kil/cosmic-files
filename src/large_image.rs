@@ -1,5 +1,4 @@
 use cosmic::widget;
-use image::ImageReader;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -154,31 +153,6 @@ pub fn should_use_dedicated_worker(
     }
 }
 
-/// Get the dimensions of an image without fully decoding it
-pub fn get_image_dimensions(path: &Path) -> Option<(u32, u32)> {
-    match ImageReader::open(path) {
-        Ok(reader) => match reader.into_dimensions() {
-            Ok((width, height)) => {
-                log::debug!(
-                    "Image dimensions: {}x{} for {}",
-                    width,
-                    height,
-                    path.display()
-                );
-                Some((width, height))
-            }
-            Err(e) => {
-                log::warn!("Failed to get dimensions for {}: {}", path.display(), e);
-                None
-            }
-        },
-        Err(e) => {
-            log::warn!("Failed to open image reader for {}: {}", path.display(), e);
-            None
-        }
-    }
-}
-
 /// Calculate the memory required to decode an image in bytes.
 /// Returns None if the calculation overflows.
 fn calculate_image_memory(width: u32, height: u32) -> Option<u64> {
@@ -263,8 +237,13 @@ pub async fn decode_large_image(
     path: PathBuf,
     target_dimensions: Option<(u32, u32)>,
 ) -> Option<(PathBuf, u32, u32, Vec<u8>)> {
+    let permit = crate::tab::THUMB_SEMAPHORE
+        .acquire_many(*crate::tab::PREVIEW_WORKERS as u32)
+        .await
+        .ok()?;
     // Decode image in blocking thread pool (CPU-intensive work should not block)
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         log::info!("Starting async decode of {}", path.display());
 
         // Use ImageReader with explicit memory limits to avoid "Memory limit exceeded" errors
@@ -408,6 +387,10 @@ impl LargeImageManager {
             generation
         );
 
+        // The gallery holds only its latest decoded full image.
+        self.decoded_images.retain(|cached, _| cached == &path);
+        self.decoded_display_sizes
+            .retain(|cached, _| cached == &path);
         self.decoded_images.insert(path.clone(), handle);
         if let Some(size) = display_size {
             self.decoded_display_sizes.insert(path.clone(), size);
@@ -425,12 +408,35 @@ impl LargeImageManager {
         self.decode_errors.remove(path);
     }
 
+    pub fn cancel_decoding_except(&mut self, keep: Option<&Path>) -> bool {
+        let before = self.decoding_images.len();
+        let generations = &mut self.decode_generations;
+        self.decoding_images.retain(|path| {
+            if keep == Some(path.as_path()) {
+                true
+            } else {
+                if let Some(generation) = generations.get_mut(path) {
+                    *generation += 1;
+                }
+                false
+            }
+        });
+        self.decoding_images.len() != before
+    }
+
+    pub fn fail_if_current(&mut self, path: PathBuf, generation: u64) {
+        if self.decode_generations.get(&path) == Some(&generation) {
+            self.store_error(path, "Failed to decode image".to_string());
+        }
+    }
+
     pub fn clear_cache(&mut self) {
         log::info!(
             "Clearing {} cached images from large image manager",
             self.decoded_images.len()
         );
         self.decoded_images.clear();
+        self.decoded_display_sizes.clear();
     }
 
     pub fn cache_size(&self) -> usize {
@@ -497,6 +503,7 @@ impl LargeImageManager {
     pub fn try_decode(
         &mut self,
         path: &PathBuf,
+        (width, height): (u32, u32),
         display_dimensions: Option<(u32, u32)>,
     ) -> (bool, Option<(u32, u32)>, u64) {
         self.clear_error(path);
@@ -513,11 +520,6 @@ impl LargeImageManager {
             let generation = self.decode_generations.get(path).copied().unwrap_or(0);
             return (false, None, generation);
         }
-
-        let Some((width, height)) = get_image_dimensions(path) else {
-            self.store_error(path.clone(), "Failed to read image dimensions".to_string());
-            return (false, None, 0);
-        };
 
         let target_dimensions = if let Some((display_w, display_h)) = display_dimensions {
             calculate_target_dimensions(width, height, display_w, display_h)

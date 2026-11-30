@@ -18,7 +18,9 @@ use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
 
+mod guards;
 pub use self::controller::{Controller, ControllerState};
+pub use self::guards::SourceGuard;
 pub mod controller;
 
 pub use notifiers::*;
@@ -112,65 +114,45 @@ async fn copy_or_move(
             to.display()
         );
 
-        // Handle duplicate file names by renaming paths
-        let from_to_pairs_iter = paths
-            .into_iter()
-            .zip(std::iter::repeat(to.as_path()))
-            .filter_map(|(from, to)| {
-                if matches!(from.parent(), Some(parent) if parent == to)
-                    && matches!(method, Method::Copy)
-                {
-                    // `from`'s parent is equal to `to` which means we're copying to the same
-                    // directory (duplicating files)
-                    let to = copy_unique_path(&from, to);
-                    Some((from, to))
-                } else if let Some(name) = from.file_name() {
-                    let to = to.join(name);
-                    Some((from, to))
-                } else {
-                    //TODO: how to handle from missing file name?
-                    None
-                }
-            });
+        let (paths, to) =
+            compio::runtime::spawn_blocking(move || guards::validate_transfer_paths(paths, &to))
+                .await
+                .map_err(wrap_compio_spawn_error)?
+                .map_err(|error| OperationError::from_err(error, &controller))?;
 
-        // Attempt quick and simple renames
-        //TODO: allow rename to be used for directories in recursive context?
+        let from_to_pairs_iter = paths.into_iter().filter_map(|from| {
+            let destination = to.join(from.file_name()?);
+            if guards::same_directory_entry(&from, &destination) {
+                return matches!(method, Method::Copy)
+                    .then(|| (from.clone(), copy_unique_path(&from, &to)));
+            }
+            Some((from, destination))
+        });
 
-        let from_to_pairs: Vec<(PathBuf, PathBuf)> = if matches!(method, Method::Move { .. }) {
-            from_to_pairs_iter
-                .map(|(from, to)| async move {
-                    //TODO: show replace dialog here?
-                    if to.exists() {
-                        return Some((from, to));
-                    }
-
-                    match compio::fs::rename(&from, &to).await {
-                        Ok(()) => {
-                            log::info!("renamed {} to {}", from.display(), to.display());
-                            None
-                        }
-                        Err(err) => {
-                            log::info!(
-                                "failed to rename {} to {}, fallback to recursive move: {}",
-                                from.display(),
-                                to.display(),
-                                err
-                            );
-                            Some((from, to))
-                        }
-                    }
-                })
-                .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>()
-                .fold(Vec::new(), |mut pairs, pair| async move {
-                    if let Some(pair) = pair {
-                        pairs.push(pair);
-                    }
-                    pairs
+        // A quick rename must never replace an object that appeared during
+        // the batch or while another program was writing to the destination.
+        let mut from_to_pairs = Vec::new();
+        let mut renamed = Vec::new();
+        for (from, to) in from_to_pairs_iter {
+            controller
+                .check()
+                .await
+                .map_err(|state| OperationError::from_state(state, &controller))?;
+            if matches!(method, Method::Move { .. }) {
+                let from_blocking = from.clone();
+                let to_blocking = to.clone();
+                let result = compio::runtime::spawn_blocking(move || {
+                    guards::rename_without_replacing(&from_blocking, &to_blocking)
                 })
                 .await
-        } else {
-            from_to_pairs_iter.collect()
-        };
+                .map_err(wrap_compio_spawn_error)?;
+                if result.is_ok() {
+                    renamed.push((from, to));
+                    continue;
+                }
+            }
+            from_to_pairs.push((from, to));
+        }
 
         let mut context = Context::new(controller.clone());
 
@@ -210,8 +192,12 @@ async fn copy_or_move(
         context
             .recursive_copy_or_move(from_to_pairs, method)
             .await?;
-
-        Result::<OperationSelection, OperationError>::Ok(context.op_sel)
+        for (from, to) in renamed {
+            context.op_sel.ignored.push(from.clone());
+            context.op_sel.selected.push(to.clone());
+            context.op_sel.moved.push((from, to));
+        }
+        Ok(context.op_sel)
     })
     .await
     .map_err(wrap_compio_spawn_error)?
@@ -367,6 +353,7 @@ pub struct OperationSelection {
     pub ignored: Vec<PathBuf>,
     // Paths to select
     pub selected: Vec<PathBuf>,
+    pub(crate) moved: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -445,6 +432,7 @@ pub enum OperationErrorType {
 #[derive(Clone, Debug)]
 pub struct OperationError {
     pub kind: OperationErrorType,
+    pub(crate) trashed: Vec<PathBuf>,
 }
 
 impl OperationError {
@@ -459,6 +447,7 @@ impl OperationError {
 
         Self {
             kind: OperationErrorType::Generic(message),
+            trashed: Vec::new(),
         }
     }
 
@@ -467,18 +456,27 @@ impl OperationError {
 
         Self {
             kind: OperationErrorType::Generic(err.to_string()),
+            trashed: Vec::new(),
         }
     }
 
     pub fn from_kind(kind: OperationErrorType, controller: &Controller) -> Self {
         controller.set_state(ControllerState::Failed);
-        Self { kind }
+        Self {
+            kind,
+            trashed: Vec::new(),
+        }
     }
 
     pub fn from_msg(m: impl Into<String>) -> Self {
         Self {
             kind: OperationErrorType::Generic(m.into()),
+            trashed: Vec::new(),
         }
+    }
+    fn with_trashed(mut self, paths: Vec<PathBuf>) -> Self {
+        self.trashed = paths;
+        self
     }
 }
 
@@ -572,6 +570,35 @@ impl Operation {
                     mode = format!("{:#03o}", mode)
                 )
             }
+        }
+    }
+
+    pub fn failure_summary(&self) -> String {
+        let source = |paths: &[PathBuf]| match paths {
+            [path] => path.display().to_string(),
+            _ => fl!("selected-items", items = paths.len()),
+        };
+        match self {
+            Operation::Copy { paths, to } => fl!(
+                "operation-copy-target",
+                selection = source(paths),
+                destination = to.display().to_string()
+            ),
+            Operation::Move { paths, to, .. } => fl!(
+                "operation-move-target",
+                selection = source(paths),
+                destination = to.display().to_string()
+            ),
+            Operation::Delete { paths } => fl!("operation-trash-target", selection = source(paths)),
+            Operation::PermanentlyDelete { paths } => {
+                fl!("operation-delete-target", selection = source(paths))
+            }
+            Operation::Rename { from, to } => fl!(
+                "renaming",
+                from = from.display().to_string(),
+                to = to.display().to_string()
+            ),
+            _ => fl!("failed-operation-title"),
         }
     }
 
@@ -701,6 +728,7 @@ impl Operation {
                         let op_sel = OperationSelection {
                             ignored: paths.clone(),
                             selected: vec![to.clone()],
+                            ..OperationSelection::default()
                         };
 
                         let mut paths = paths;
@@ -871,20 +899,28 @@ impl Operation {
             }
             Self::Delete { paths } => {
                 let total = paths.len();
+                let mut trashed = Vec::with_capacity(total);
                 for (i, path) in paths.into_iter().enumerate() {
-                    futures::executor::block_on(async {
-                        controller
-                            .check()
-                            .await
-                            .map_err(|s| OperationError::from_state(s, &controller))
-                    })?;
-
+                    if let Err(state) = controller.check().await {
+                        return Err(
+                            OperationError::from_state(state, &controller).with_trashed(trashed)
+                        );
+                    }
                     controller.set_progress((i as f32) / (total as f32));
-
-                    compio::runtime::spawn_blocking(|| Trash::trash(path))
-                        .await
-                        .map_err(wrap_compio_spawn_error)?
-                        .map_err(|e| OperationError::from_err(e, &controller))?;
+                    let original = path.clone();
+                    let result = compio::runtime::spawn_blocking(move || {
+                        Trash::trash(path.clone())
+                            .map_err(|error| format!("{}: {}", path.display(), error))
+                    })
+                    .await
+                    .map_err(wrap_compio_spawn_error)
+                    .and_then(|result| {
+                        result.map_err(|error| OperationError::from_err(error, &controller))
+                    });
+                    if let Err(error) = result {
+                        return Err(error.with_trashed(trashed));
+                    }
+                    trashed.push(original);
                 }
                 Ok(OperationSelection::default())
             }
@@ -1037,6 +1073,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: Vec::new(),
                         selected: vec![path],
+                        ..OperationSelection::default()
                     })
                 })
             }
@@ -1056,6 +1093,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: Vec::new(),
                         selected: vec![path],
+                        ..OperationSelection::default()
                     })
                 })
             }
@@ -1116,6 +1154,7 @@ impl Operation {
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: vec![from],
                         selected: vec![to],
+                        ..OperationSelection::default()
                     })
                 })
             }
@@ -1142,6 +1181,7 @@ impl Operation {
                 Ok(OperationSelection {
                     ignored: Vec::new(),
                     selected: paths,
+                    ..OperationSelection::default()
                 })
             }
             Self::SetExecutableAndLaunch { path } => {
@@ -1207,6 +1247,7 @@ impl Operation {
                 Ok(OperationSelection {
                     ignored: Vec::new(),
                     selected: vec![path],
+                    ..OperationSelection::default()
                 })
             }
         };
@@ -1399,6 +1440,45 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test(compio::test)]
+    async fn same_folder_alias_move_keeps_the_original_entry() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let real = fixture.path().join("real");
+        let alias = fixture.path().join("alias");
+        std::fs::create_dir(&real)?;
+        symlink(&real, &alias)?;
+        std::fs::write(real.join("file"), b"original contents")?;
+        symlink(real.join("file"), real.join("link"))?;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let move_entries = Operation::Move {
+            paths: vec![alias.join("file"), alias.join("link")],
+            to: alias,
+            cross_device_copy: false,
+        };
+        let execute = async move {
+            move_entries
+                .perform(&sync::Mutex::new(tx).into(), Controller::default())
+                .await
+        };
+        let answer_conflicts = async move {
+            while let Some(message) = rx.next().await {
+                if let Message::DialogPush(DialogPage::Replace { tx, .. }, _) = message {
+                    tx.send(ReplaceResult::Replace(true)).await.unwrap();
+                }
+            }
+        };
+
+        let (_, result) = future::join(answer_conflicts, execute).await;
+        assert!(result.unwrap().moved.is_empty());
+        assert_eq!(std::fs::read(real.join("file"))?, b"original contents");
+        assert!(std::fs::symlink_metadata(real.join("link"))?.is_symlink());
+        Ok(())
+    }
+
     #[test(compio::test)]
     async fn copy_to_diff_dir_doesnt_dupe_files() -> io::Result<()> {
         let fs = simple_fs(NUM_FILES, NUM_HIDDEN, NUM_DIRS, NUM_NESTED, NAME_LEN)?;
@@ -1425,13 +1505,14 @@ mod tests {
             first_file.display(),
             second_dir.display()
         );
+        let previous_destination = std::fs::read(second_dir.join(base_name))?;
         operation_copy(vec![first_file.clone()], second_dir.clone())
             .await
-            .expect(concat!(
-                "Copy operation should have been cancelled ",
-                "because we're copying to different directories ",
-                "without replacement"
-            ));
+            .expect("Declining the overwrite should leave the files in place");
+        assert_eq!(
+            std::fs::read(second_dir.join(base_name))?,
+            previous_destination
+        );
         assert!(
             first_dir.join(base_name).exists(),
             "First file should still exist"

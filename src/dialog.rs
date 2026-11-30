@@ -7,7 +7,7 @@ use cosmic::cosmic_config::ConfigSet;
 use cosmic::iced::core::SmolStr;
 use cosmic::iced::core::widget::operation;
 use cosmic::iced::futures::{self, SinkExt};
-use cosmic::iced::keyboard::key::{Named, Physical};
+use cosmic::iced::keyboard::key::Physical;
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers};
 use cosmic::iced::platform_specific::shell::{self as iced_winit, SurfaceIdWrapper};
 use cosmic::iced::widget::scrollable;
@@ -27,6 +27,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::any::TypeId;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{self, Instant};
 use std::{env, fmt, fs};
 
@@ -36,12 +37,14 @@ use crate::app::{
 use crate::config::{
     Config, DialogConfig, State, TIME_CONFIG_ID, ThumbCfg, TimeConfig, TypeToSearch,
 };
-use crate::item::{Item, ItemMetadata, folder_icon_symbolic};
+use crate::item::{FsKind, Item, SearchItem, folder_icon_symbolic};
 use crate::key_bind::key_binds;
 use crate::localize::LANGUAGE_SORTER;
-use crate::location::{Location, SearchLocation};
+use crate::location::{Location, ScannedLocation};
 use crate::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
+use crate::storage::{SidebarStorage, reconcile_watcher, watcher_metadata_paths};
 use crate::tab::{self, HeadingOptions, Tab};
+use crate::trash::TrashItemSize;
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
 use crate::{fl, home_dir, menu, mime_icon};
 
@@ -131,6 +134,74 @@ pub enum DialogFilterPattern {
 pub struct DialogFilter {
     pub label: String,
     pub patterns: Vec<DialogFilterPattern>,
+}
+
+#[derive(Debug)]
+pub(crate) struct DialogItemFilter {
+    globs: Vec<glob::Pattern>,
+    mimes: Vec<Mime>,
+}
+
+impl DialogItemFilter {
+    fn new(filter: &DialogFilter) -> Self {
+        let mut compiled = Self {
+            globs: Vec::new(),
+            mimes: Vec::new(),
+        };
+        for pattern in &filter.patterns {
+            match pattern {
+                DialogFilterPattern::Glob(value) => match glob::Pattern::new(value) {
+                    Ok(pattern) => compiled.globs.push(pattern),
+                    Err(error) => log::warn!("failed to parse dialog glob {value:?}: {error}"),
+                },
+                DialogFilterPattern::Mime(value) => match value.parse() {
+                    Ok(mime) => compiled.mimes.push(mime),
+                    Err(error) => log::warn!("failed to parse dialog MIME {value:?}: {error}"),
+                },
+            }
+        }
+        compiled
+    }
+
+    fn matches(&self, name: &str, mime: impl FnOnce() -> Mime) -> bool {
+        if self.globs.iter().any(|glob| glob.matches(name)) {
+            return true;
+        }
+        if self.mimes.is_empty() {
+            return false;
+        }
+
+        let mime = mime();
+        self.mimes.iter().any(|filter| {
+            if filter.subtype() == mime::STAR {
+                filter.type_() == mime.type_()
+            } else {
+                *filter == mime || mime_icon::is_mime_subclass_of(&mime, filter)
+            }
+        })
+    }
+
+    fn includes_item(&self, item: &Item) -> bool {
+        item.metadata.is_dir() || self.matches(&item.name, || item.mime.clone())
+    }
+
+    pub(crate) fn includes_search(&self, item: &SearchItem) -> bool {
+        match item {
+            SearchItem::Path(path, name, metadata) => {
+                metadata.is_dir()
+                    || self.matches(name, || {
+                        let remote = FsKind::new(metadata) != FsKind::Local;
+                        mime_icon::mime_for_path(path, Some(metadata), remote)
+                    })
+            }
+            SearchItem::Trash(entry, size) => {
+                matches!(size, TrashItemSize::Entries(_))
+                    || self.matches(&entry.name.to_string_lossy(), || {
+                        mime_icon::mime_for_path(&entry.original_path, None, true)
+                    })
+            }
+        }
+    }
 }
 
 impl AsRef<str> for DialogFilter {
@@ -279,15 +350,9 @@ impl<M: Send + 'static> Dialog<M> {
         core.set_main_window_id(Some(window_id));
         let flags = Flags {
             kind: dialog_settings.kind,
-            path_opt: dialog_settings.path_opt.as_ref().and_then(|path| {
-                match fs::canonicalize(path) {
-                    Ok(ok) => Some(ok),
-                    Err(err) => {
-                        log::warn!("failed to canonicalize {}: {}", path.display(), err);
-                        None
-                    }
-                }
-            }),
+            path_opt: dialog_settings
+                .path_opt
+                .and_then(|path| std::path::absolute(path).ok()),
             window_id,
             config_handler,
             config,
@@ -345,6 +410,7 @@ impl<M: Send + 'static> Dialog<M> {
         let mapper = self.mapper;
         self.cosmic.app.filters = filters.into();
         self.cosmic.app.filter_selected = filter_selected;
+        self.cosmic.app.update_item_filter();
         self.cosmic
             .app
             .rescan_tab(None)
@@ -461,7 +527,6 @@ enum Message {
     DialogCancel,
     DialogComplete,
     DialogUpdate(DialogPage),
-    Escape,
     Filename(String),
     Filter(usize),
     Key(Modifiers, Key, Physical, Option<SmolStr>),
@@ -471,17 +536,22 @@ enum Message {
     NewFolder,
     NotifyEvents(Vec<DebouncedEvent>),
     NotifyWatcher(WatcherWrapper),
+    WatcherUpdated(WatcherWrapper, FxHashSet<PathBuf>),
+    FavoriteType(PathBuf, u64, bool),
     Open,
+    RevealInParent,
     Preview,
     Save(bool),
     ScrollTab(i16),
     SearchActivate,
     SearchClear,
     SearchInput(String),
+    SearchSubmit,
+    SearchPreedit(bool),
     Surface(cosmic::surface::Action<Message>),
     #[allow(clippy::enum_variant_names)]
     TabMessage(tab::Message),
-    TabRescan(Location, Option<Box<Item>>, Vec<Item>, Option<Vec<PathBuf>>),
+    TabRescan(u64, Location, ScannedLocation, Option<Vec<PathBuf>>),
     TabView(tab::View),
     TimeConfigChange(TimeConfig),
     ToggleFoldersFirst,
@@ -497,6 +567,7 @@ impl From<AppMessage> for Message {
             AppMessage::None => Self::None,
             AppMessage::Preview(_entity_opt) => Self::Preview,
             AppMessage::SearchActivate => Self::SearchActivate,
+            AppMessage::OpenItemLocation(_) => Self::RevealInParent,
             AppMessage::ScrollTab(scroll_speed) => Self::ScrollTab(scroll_speed),
             AppMessage::TabMessage(_entity_opt, tab_message) => Self::TabMessage(tab_message),
             AppMessage::TabView(_entity_opt, view) => Self::TabView(view),
@@ -555,8 +626,11 @@ struct App {
     modifiers: Modifiers,
     mounter_items: FxHashMap<MounterKey, MounterItems>,
     nav_model: segmented_button::SingleSelectModel,
+    sidebar_storage: SidebarStorage,
+    initial_path_fallback: Option<(Location, PathBuf)>,
     result_opt: Option<DialogResult>,
     search_id: widget::Id,
+    search_composing: bool,
     tab: Tab,
     key_binds: HashMap<KeyBind, Action>,
     watcher_opt: Option<(
@@ -731,41 +805,56 @@ impl App {
         widget::column::with_children(children).into()
     }
 
-    fn rescan_tab(&self, selection_paths: Option<Vec<PathBuf>>) -> Task<Message> {
+    fn rescan_tab(&mut self, selection_paths: Option<Vec<PathBuf>>) -> Task<Message> {
         let location = self.tab.location.clone();
+        if matches!(location, Location::Search(..)) {
+            return Task::none();
+        }
+        let request = self.tab.storage_scans.start();
+        let id = request.id();
         let icon_sizes = self.tab.config.icon_sizes;
+        let fallback = self
+            .initial_path_fallback
+            .as_ref()
+            .filter(|(initial, _)| initial == &location)
+            .map(|(_, fallback)| fallback.clone());
+        #[cfg(feature = "gvfs")]
         let mounter_items = self.mounter_items.clone();
         Task::future(async move {
-            let location2 = location.clone();
-            match tokio::task::spawn_blocking(move || location2.scan(icon_sizes)).await {
-                Ok((parent_item_opt, mut items)) => {
-                    #[cfg(feature = "gvfs")]
-                    {
-                        let mounter_paths: Box<[_]> = mounter_items
-                            .values()
-                            .flatten()
-                            .filter_map(MounterItem::path)
-                            .collect();
-                        if !mounter_paths.is_empty() {
-                            for item in &mut items {
-                                item.is_mount_point =
-                                    item.path_opt().is_some_and(|p| mounter_paths.contains(p));
-                            }
-                        }
+            let scan_location = location.clone();
+            let Some(mut scanned) = request
+                .run(&location, "dialog-scan", move || match fallback {
+                    Some(fallback) => scan_location.scan_initial_path(icon_sizes, fallback),
+                    None => scan_location.scan_for_tab(icon_sizes),
+                })
+                .await
+            else {
+                return cosmic::action::none();
+            };
+            #[cfg(feature = "gvfs")]
+            {
+                let mounter_paths: Box<[_]> = mounter_items
+                    .values()
+                    .flatten()
+                    .filter_map(MounterItem::path)
+                    .collect();
+                if !mounter_paths.is_empty() {
+                    for item in &mut scanned.items {
+                        item.is_mount_point =
+                            item.path_opt().is_some_and(|p| mounter_paths.contains(p));
                     }
-                    cosmic::action::app(Message::TabRescan(
-                        location,
-                        parent_item_opt,
-                        items,
-                        selection_paths,
-                    ))
-                }
-                Err(err) => {
-                    log::warn!("failed to rescan: {err}");
-                    cosmic::action::none()
                 }
             }
+            cosmic::action::app(Message::TabRescan(id, location, scanned, selection_paths))
         })
+    }
+
+    fn update_item_filter(&mut self) {
+        let filter = self
+            .filter_selected
+            .and_then(|index| self.filters.get(index))
+            .map(|filter| Arc::new(DialogItemFilter::new(filter)));
+        self.tab.set_dialog_item_filter(filter);
     }
 
     fn search_get(&self) -> Option<&str> {
@@ -776,61 +865,43 @@ impl App {
     }
 
     fn search_set(&mut self, term_opt: Option<String>) -> Task<Message> {
-        let location_opt = match term_opt {
-            Some(term) => {
-                let search_location = if let Some(path) = self.tab.location.path_opt() {
-                    Some(SearchLocation::Path(path.clone()))
-                } else if self.tab.location.is_recents() {
-                    Some(SearchLocation::Recents)
-                } else if self.tab.location.is_trash() {
-                    Some(SearchLocation::Trash)
-                } else {
-                    None
-                };
-
-                search_location.map(|search_location| {
-                    (
-                        Location::Search(
-                            search_location,
-                            term,
-                            self.tab.config.show_hidden,
-                            Instant::now(),
-                        ),
-                        true,
-                    )
-                })
-            }
-            None => match &self.tab.location {
-                Location::Search(search_location, ..) => match search_location {
-                    SearchLocation::Path(path) => Some((Location::Path(path.clone()), false)),
-                    SearchLocation::Recents => Some((Location::Recents, false)),
-                    SearchLocation::Trash => Some((Location::Trash, false)),
-                },
-                _ => None,
-            },
+        let was_search = self.tab.search_status().is_some();
+        let mut selection = None;
+        let location = match term_opt {
+            Some(term) => self.tab.location.search_scope().map(|scope| {
+                self.tab.remember_search_origin();
+                Location::Search(scope, term, self.tab.config.show_hidden, Instant::now())
+            }),
+            None => self.tab.take_search_origin().map(|(origin, selected)| {
+                selection = (!selected.is_empty()).then_some(selected);
+                origin
+            }),
         };
-        if let Some((location, focus_search)) = location_opt {
-            self.tab.change_location(&location, None);
-            return Task::batch([
-                self.update_title(),
-                self.update_watcher(),
-                self.rescan_tab(None),
-                if focus_search {
-                    widget::text_input::focus(self.search_id.clone())
-                } else {
-                    Task::none()
-                },
-            ]);
-        }
-        Task::none()
+        let Some(location) = location else {
+            return Task::none();
+        };
+        let entering_search = matches!(location, Location::Search(..)) && !was_search;
+        self.tab.change_location(&location, None);
+        Task::batch([
+            self.update_title(),
+            self.update_watcher(),
+            self.rescan_tab(selection),
+            if entering_search {
+                widget::text_input::focus(self.search_id.clone())
+            } else {
+                Task::none()
+            },
+        ])
     }
 
     fn update_config(&mut self) -> Task<Message> {
         self.core.window.show_context = self.flags.config.dialog.show_details;
         let config = self.flags.config.dialog_tab();
         self.tab.config.view = config.view;
-        self.update_nav_model();
-        self.update(Message::TabMessage(tab::Message::Config(config)))
+        Task::batch([
+            self.refresh_sidebar(false),
+            self.update(Message::TabMessage(tab::Message::Config(config))),
+        ])
     }
 
     fn with_dialog_config<F: Fn(&mut DialogConfig)>(&mut self, f: F) -> Task<Message> {
@@ -869,6 +940,31 @@ impl App {
         }
     }
 
+    fn refresh_sidebar(&mut self, refresh: bool) -> Task<Message> {
+        self.update_nav_model();
+        let paths = self
+            .flags
+            .config
+            .favorites
+            .iter()
+            .filter_map(|favorite| favorite.path_opt());
+        let requests = self.sidebar_storage.update(paths, refresh);
+        Task::batch(requests.into_iter().map(|(path, request)| {
+            Task::future(async move {
+                let id = request.id();
+                let location = Location::Path(path.clone());
+                let probe = path.clone();
+                match request
+                    .run_background(&location, "sidebar", move || probe.is_dir())
+                    .await
+                {
+                    Some(is_dir) => cosmic::action::app(Message::FavoriteType(path, id, is_dir)),
+                    None => cosmic::action::none(),
+                }
+            })
+        }))
+    }
+
     fn update_nav_model(&mut self) {
         let mut nav_model = segmented_button::ModelBuilder::default();
 
@@ -885,10 +981,11 @@ impl App {
                 let Some(name) = favorite.display_name() else {
                     continue;
                 };
+                let is_directory = self.sidebar_storage.is_directory(&path);
                 nav_model = nav_model.insert(move |b| {
                     b.text(name.clone())
                         .icon(
-                            widget::icon::icon(if path.is_dir() {
+                            widget::icon::icon(if is_directory {
                                 folder_icon_symbolic(&path, 16)
                             } else {
                                 widget::icon::from_name("text-x-generic-symbolic")
@@ -940,46 +1037,22 @@ impl App {
     }
 
     fn update_watcher(&mut self) -> Task<Message> {
-        if let Some((mut watcher, old_paths)) = self.watcher_opt.take() {
-            let mut new_paths = FxHashSet::default();
-            if let Some(path) = &self.tab.location.path_opt() {
-                new_paths.insert((*path).clone());
-            }
-
-            // Unwatch paths no longer used
-            for path in &old_paths {
-                if !new_paths.contains(path) {
-                    match watcher.unwatch(path) {
-                        Ok(()) => {
-                            log::debug!("unwatching {}", path.display());
-                        }
-                        Err(err) => {
-                            log::debug!("failed to unwatch {}: {}", path.display(), err);
-                        }
-                    }
-                }
-            }
-
-            // Watch new paths
-            for path in &new_paths {
-                if !old_paths.contains(path) {
-                    //TODO: should this be recursive?
-                    match watcher.watch(path, notify::RecursiveMode::NonRecursive) {
-                        Ok(()) => {
-                            log::debug!("watching {}", path.display());
-                        }
-                        Err(err) => {
-                            log::debug!("failed to watch {}: {}", path.display(), err);
-                        }
-                    }
-                }
-            }
-
-            self.watcher_opt = Some((watcher, new_paths));
+        let Some((watcher, old_paths)) = self.watcher_opt.take() else {
+            // A pending update reconciles with the newest paths on delivery.
+            return Task::none();
+        };
+        let new_paths = self.tab.location.path_opt().cloned().into_iter().collect();
+        if old_paths == new_paths {
+            self.watcher_opt = Some((watcher, old_paths));
+            return Task::none();
         }
-
-        //TODO: should any of this run in a command?
-        Task::none()
+        Task::future(async move {
+            let watcher_opt = reconcile_watcher(watcher, old_paths, new_paths.clone()).await;
+            cosmic::action::app(Message::WatcherUpdated(
+                WatcherWrapper { watcher_opt },
+                new_paths,
+            ))
+        })
     }
 }
 
@@ -1015,13 +1088,12 @@ impl Application for App {
         let title = flags.kind.title();
         let accept_label = flags.kind.accept_label();
 
-        let location = Location::Path(match &flags.path_opt {
-            Some(path) => path.clone(),
-            None => match env::current_dir() {
-                Ok(path) => path,
-                Err(_) => home_dir(),
-            },
-        });
+        let fallback = env::current_dir().unwrap_or_else(|_| home_dir());
+        let location = Location::Path(flags.path_opt.clone().unwrap_or_else(|| fallback.clone()));
+        let initial_path_fallback = flags
+            .path_opt
+            .as_ref()
+            .map(|_| (location.clone(), fallback));
 
         let mut tab = Tab::new(
             location,
@@ -1060,9 +1132,12 @@ impl Application for App {
             nav_model: segmented_button::ModelBuilder::default().build(),
             result_opt: None,
             search_id: widget::Id::new("Dialog File Search"),
+            search_composing: false,
             tab,
             key_binds,
             watcher_opt: None,
+            sidebar_storage: SidebarStorage::default(),
+            initial_path_fallback,
             auto_scroll_speed: None,
             type_select_prefix: String::new(),
             type_select_last_key: None,
@@ -1213,29 +1288,36 @@ impl Application for App {
 
         if let Some(term) = self.search_get() {
             if self.core.is_condensed() {
-                elements.push(
-                    //TODO: selected state is not appearing different
-                    widget::button::icon(widget::icon::from_name("system-search-symbolic"))
-                        .on_press(Message::SearchClear)
-                        .padding(8)
-                        .selected(true)
-                        .into(),
-                );
+                elements.push(tab::search_header_button(Some(Message::SearchClear), true));
             } else {
                 elements.push(
-                    widget::text_input::search_input("", term)
+                    widget::text_input::search_input(fl!("search-input"), term)
                         .width(Length::Fixed(240.0))
                         .id(self.search_id.clone())
                         .on_clear(Message::SearchClear)
                         .on_input(Message::SearchInput)
+                        .on_submit(|_| Message::SearchSubmit)
                         .into(),
                 );
             }
         } else {
+            let available = self.tab.location.search_scope().is_some();
+            elements.push(tab::search_header_button(
+                available.then_some(Message::SearchActivate),
+                false,
+            ));
+        }
+
+        if self.tab.can_filter_folder() {
             elements.push(
-                widget::button::icon(widget::icon::from_name("system-search-symbolic"))
-                    .on_press(Message::SearchActivate)
-                    .padding(8)
+                widget::button::text(fl!("folder-filter"))
+                    .id(widget::Id::new("folder-filter-button"))
+                    .class(if self.tab.folder_filter_active() {
+                        theme::Button::Suggested
+                    } else {
+                        theme::Button::Text
+                    })
+                    .on_press(Message::TabMessage(tab::Message::FolderFilterActivate))
                     .into(),
             );
         }
@@ -1326,8 +1408,14 @@ impl Application for App {
         }
 
         if self.search_get().is_some() {
-            // Close search if open
+            if std::mem::take(&mut self.search_composing) {
+                return widget::text_input::focus(self.search_id.clone());
+            }
             return self.search_set(None);
+        }
+
+        if self.tab.folder_filter_active() {
+            return self.update(Message::TabMessage(tab::Message::FolderFilterClear));
         }
 
         let had_focused_button = self.tab.select_focus_id().is_some();
@@ -1355,6 +1443,8 @@ impl Application for App {
         match message {
             Message::None => {}
             Message::Cancel => {
+                self.tab
+                    .update(tab::Message::SearchStop, Modifiers::empty());
                 self.result_opt = Some(DialogResult::Cancel);
                 return window::close(self.flags.window_id);
             }
@@ -1416,7 +1506,6 @@ impl Application for App {
                     self.dialog_pages[0] = dialog_page;
                 }
             }
-            Message::Escape => return self.on_escape(),
             Message::Filename(new_filename) => {
                 // Select based on filename
                 self.tab.select_name(&new_filename);
@@ -1431,6 +1520,7 @@ impl Application for App {
                 } else {
                     self.filter_selected = None;
                 }
+                self.update_item_filter();
                 return self.rescan_tab(None);
             }
             Message::Key(modifiers, key, physical_key, text) => {
@@ -1546,7 +1636,7 @@ impl Application for App {
 
                 // Update nav bar
                 //TODO: this could change favorites IDs while they are in use
-                self.update_nav_model();
+                commands.push(self.refresh_sidebar(true));
 
                 return Task::batch(commands);
             }
@@ -1567,55 +1657,28 @@ impl Application for App {
             }
             Message::NotifyEvents(events) => {
                 log::debug!("{events:?}");
-
                 if let Some(path) = self.tab.location.path_opt() {
-                    let mut contains_change = false;
-                    for event in &events {
-                        for event_path in &event.paths {
-                            if event_path.starts_with(path) {
-                                if let notify::EventKind::Modify(
-                                    notify::event::ModifyKind::Metadata(_)
-                                    | notify::event::ModifyKind::Data(_),
-                                ) = event.kind
-                                {
-                                    // If metadata or data changed, find the matching item and reload it
-                                    //TODO: this could be further optimized by looking at what exactly changed
-                                    if let Some(items) = &mut self.tab.items_opt {
-                                        for item in items.iter_mut() {
-                                            if item.path_opt() == Some(event_path) {
-                                                //TODO: reload more, like mime types?
-                                                match fs::metadata(event_path) {
-                                                    Ok(new_metadata) => {
-                                                        if let ItemMetadata::Path {
-                                                            metadata, ..
-                                                        } = &mut item.metadata
-                                                        {
-                                                            *metadata = new_metadata;
-                                                        }
-                                                    }
-                                                    Err(err) => {
-                                                        log::warn!(
-                                                            "failed to reload metadata for {}: {}",
-                                                            path.display(),
-                                                            err
-                                                        );
-                                                    }
-                                                }
-                                                //TODO item.thumbnail_opt =
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // Any other events reload the whole tab
-                                    contains_change = true;
-                                    break;
-                                }
-                            }
+                    match watcher_metadata_paths(&events, path) {
+                        Some(paths) if !paths.is_empty() => {
+                            return self
+                                .tab
+                                .refresh_metadata(paths)
+                                .map(|message| cosmic::action::app(Message::TabMessage(message)));
                         }
+                        Some(_) => {}
+                        None => return self.rescan_tab(None),
                     }
-                    if contains_change {
-                        return self.rescan_tab(None);
-                    }
+                }
+            }
+            Message::FavoriteType(path, id, is_dir) => {
+                if self.sidebar_storage.record(&path, id, is_dir) {
+                    self.update_nav_model();
+                }
+            }
+            Message::WatcherUpdated(mut watcher_wrapper, paths) => {
+                if let Some(watcher) = watcher_wrapper.watcher_opt.take() {
+                    self.watcher_opt = Some((watcher, paths));
+                    return self.update_watcher();
                 }
             }
             Message::NotifyWatcher(mut watcher_wrapper) => match watcher_wrapper.watcher_opt.take()
@@ -1724,16 +1787,39 @@ impl Application for App {
                 return Task::batch(tasks);
             }
             Message::SearchClear => {
+                self.search_composing = false;
                 return self.search_set(None);
             }
             Message::SearchInput(input) => {
                 return self.search_set(Some(input));
             }
+            Message::SearchSubmit => {
+                if !self.search_composing {
+                    return self.update(Message::TabMessage(tab::Message::SearchSubmit));
+                }
+            }
+            Message::SearchPreedit(active) => {
+                self.search_composing = active && self.search_get().is_some();
+            }
+            Message::RevealInParent => {
+                if let Some(path) = self
+                    .tab
+                    .selected_locations()
+                    .into_iter()
+                    .find_map(Location::into_path_opt)
+                    && let Some(parent) = path.parent()
+                {
+                    self.tab
+                        .change_location(&Location::Path(parent.to_path_buf()), None);
+                    return Task::batch([
+                        self.update_title(),
+                        self.update_watcher(),
+                        self.rescan_tab(Some(vec![path])),
+                    ]);
+                }
+            }
             Message::TabMessage(tab_message) => {
-                let click_i_opt = match tab_message {
-                    tab::Message::Click(click_i_opt) => click_i_opt,
-                    _ => None,
-                };
+                let click_i_opt = self.tab.click_index(&tab_message);
 
                 let tab_commands = self.tab.update(tab_message, self.modifiers);
 
@@ -1755,6 +1841,7 @@ impl Application for App {
                             commands.push(self.update(Message::from(action.message())));
                         }
                         tab::Command::ChangeLocation(_tab_title, _tab_path, selection_paths) => {
+                            self.initial_path_fallback = None;
                             commands.push(Task::batch([
                                 self.update_watcher(),
                                 self.rescan_tab(selection_paths),
@@ -1815,48 +1902,28 @@ impl Application for App {
                 }
                 return Task::batch(commands);
             }
-            Message::TabRescan(location, parent_item_opt, mut items, selection_paths) => {
-                if location == self.tab.location {
-                    // Filter
-                    if let Some(filter_i) = self.filter_selected
-                        && let Some(filter) = self.filters.get(filter_i)
+            Message::TabRescan(id, requested_location, scanned, selection_paths) => {
+                if requested_location == self.tab.location && self.tab.storage_scans.complete(id) {
+                    if self
+                        .initial_path_fallback
+                        .as_ref()
+                        .is_some_and(|(initial, _)| *initial == requested_location)
                     {
-                        let mut parsed_globs = Vec::new();
-                        let mut mimes = Vec::new();
-                        for pattern in &filter.patterns {
-                            match pattern {
-                                DialogFilterPattern::Glob(value) => {
-                                    match glob::Pattern::new(value) {
-                                        Ok(glob) => parsed_globs.push(glob),
-                                        Err(err) => {
-                                            log::warn!("failed to parse glob {value:?}: {err}");
-                                        }
-                                    }
-                                }
-                                DialogFilterPattern::Mime(value) => match value.parse::<Mime>() {
-                                    Ok(parsed) => mimes.push(parsed),
-                                    Err(err) => {
-                                        log::warn!("failed to parse mime {value:?}: {err}");
-                                    }
-                                },
-                            }
-                        }
-
-                        items.retain(|item| {
-                            // Directories are always shown
-                            item.metadata.is_dir()
-                                // Check for mime type match (first because it is faster)
-                                    || mimes.iter().any(|filter_mime| {
-                                        if filter_mime.subtype() == mime::STAR {
-                                            filter_mime.type_() == item.mime.type_()
-                                        } else {
-                                            *filter_mime == item.mime
-                                                || mime_icon::is_mime_subclass_of(&item.mime, filter_mime)
-                                        }
-                                    })
-                                // Check for glob match (last because it is slower)
-                                    || parsed_globs.iter().any(|glob| glob.matches(&item.name))
-                        });
+                        self.initial_path_fallback = None;
+                    }
+                    let ScannedLocation {
+                        location,
+                        ancestors,
+                        title,
+                        parent,
+                        mut items,
+                        error,
+                    } = scanned;
+                    let location_changed = self.tab.location != location;
+                    self.tab.apply_scan_location(location, ancestors, title);
+                    self.tab.storage_error = error;
+                    if let Some(filter) = self.tab.dialog_item_filter.as_ref() {
+                        items.retain(|item| filter.includes_item(item));
                     }
 
                     // Select based on filename
@@ -1866,8 +1933,14 @@ impl Application for App {
                         }
                     }
 
-                    self.tab.parent_item_opt = parent_item_opt;
+                    self.tab.parent_item_opt = parent;
                     self.tab.set_items(items);
+                    let watcher = if location_changed {
+                        self.activate_nav_model_location(&self.tab.location.clone());
+                        self.update_watcher()
+                    } else {
+                        Task::none()
+                    };
 
                     if let Some(mut selection_paths) = selection_paths {
                         if !self.flags.kind.multiple() {
@@ -1876,21 +1949,19 @@ impl Application for App {
                         self.tab.select_paths(selection_paths);
                     }
 
-                    // Reset focus on location change
-                    if self.search_get().is_some() {
-                        return widget::text_input::focus(self.search_id.clone());
-                    }
-                    if let DialogKind::SaveFile { filename } = &self.flags.kind {
-                        return Task::batch([
+                    let focus = if let DialogKind::SaveFile { filename } = &self.flags.kind {
+                        Task::batch([
                             widget::text_input::focus(self.filename_id.clone()),
                             widget::text_input::select_until_last(
                                 self.filename_id.clone(),
                                 filename,
                                 '.',
                             ),
-                        ]);
-                    }
-                    return widget::text_input::focus(self.filename_id.clone());
+                        ])
+                    } else {
+                        widget::text_input::focus(self.filename_id.clone())
+                    };
+                    return Task::batch([watcher, focus]);
                 }
             }
             Message::TabView(view) => {
@@ -1946,14 +2017,22 @@ impl Application for App {
         {
             col = col.push(
                 widget::container(
-                    widget::text_input::search_input("", term)
+                    widget::text_input::search_input(fl!("search-input"), term)
                         .width(Length::Fill)
                         .id(self.search_id.clone())
                         .on_clear(Message::SearchClear)
-                        .on_input(Message::SearchInput),
+                        .on_input(Message::SearchInput)
+                        .on_submit(|_| Message::SearchSubmit),
                 )
                 .padding(space_xxs),
             );
+        }
+
+        if let Some(filter) = self.tab.folder_filter_view() {
+            col = col.push(filter.map(Message::TabMessage));
+        }
+        if let Some(search) = self.tab.search_controls() {
+            col = col.push(search.map(Message::TabMessage));
         }
 
         col = col.push(
@@ -1984,14 +2063,15 @@ impl Application for App {
                     event::Status::Ignored => {
                         Some(Message::Key(modifiers, key, physical_key, text))
                     }
-                    event::Status::Captured => {
-                        if key == Key::Named(Named::Escape) {
-                            Some(Message::Escape)
-                        } else {
-                            None
-                        }
-                    }
+                    event::Status::Captured => None,
                 },
+                Event::InputMethod(cosmic::iced::core::input_method::Event::Preedit(text, _)) => {
+                    Some(Message::SearchPreedit(!text.is_empty()))
+                }
+                Event::InputMethod(
+                    cosmic::iced::core::input_method::Event::Commit(_)
+                    | cosmic::iced::core::input_method::Event::Closed,
+                ) => Some(Message::SearchPreedit(false)),
                 Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
                     Some(Message::ModifiersChanged(modifiers))
                 }

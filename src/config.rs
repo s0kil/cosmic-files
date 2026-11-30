@@ -152,6 +152,7 @@ pub enum TypeToSearch {
 pub struct State {
     pub sort_names: FxOrderMap<String, (HeadingOptions, bool)>,
     pub dialog_sort_name: (HeadingOptions, bool),
+    pub workspace: Option<crate::workspace::WorkspaceSnapshot>,
 }
 
 impl Default for State {
@@ -164,6 +165,7 @@ impl Default for State {
                 )
             })),
             dialog_sort_name: (HeadingOptions::Modified, false),
+            workspace: None,
         }
     }
 }
@@ -209,6 +211,7 @@ pub struct Config {
     pub favorites: Vec<Favorite>,
     pub show_details: bool,
     pub show_recents: bool,
+    pub restore_workspace: bool,
     pub tab: TabConfig,
     pub type_to_search: TypeToSearch,
 }
@@ -247,6 +250,7 @@ impl Config {
         TabConfig {
             folders_first: self.dialog.folders_first,
             icon_sizes: self.dialog.icon_sizes,
+            list_density: self.tab.list_density,
             military_time: self.tab.military_time,
             show_hidden: self.dialog.show_hidden,
             single_click: false,
@@ -273,6 +277,7 @@ impl Default for Config {
             ],
             show_details: false,
             show_recents: true,
+            restore_workspace: false,
             tab: TabConfig::default(),
             type_to_search: TypeToSearch::Recursive,
         }
@@ -351,6 +356,13 @@ impl Default for ThumbCfg {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub enum ListDensity {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
 /// Global and local [`crate::tab::Tab`] config.
 ///
 /// [`TabConfig`] contains options that are passed to each instance of [`crate::tab::Tab`].
@@ -363,6 +375,8 @@ pub struct TabConfig {
     pub folders_first: bool,
     /// Icon zoom
     pub icon_sizes: IconSizes,
+    /// Vertical spacing between list and search rows.
+    pub list_density: ListDensity,
     #[serde(skip)]
     /// 24 hour clock; this is neither serialized nor deserialized because we use the user's global
     /// preference rather than save it
@@ -380,6 +394,7 @@ impl Default for TabConfig {
         Self {
             folders_first: true,
             icon_sizes: IconSizes::default(),
+            list_density: ListDensity::default(),
             military_time: false,
             show_hidden: false,
             single_click: false,

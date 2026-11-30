@@ -245,7 +245,20 @@ pub fn context_menu(
                 } else {
                     if matches!(tab.mode, tab::Mode::App) {
                         children.push(menu::Item::Divider);
-                        children.push(menu_item(fl!("add-to-sidebar"), Action::AddToSidebar));
+                        children.push(menu_item(
+                            if selected == 1 {
+                                fl!("pin-item-location")
+                            } else {
+                                fl!("pin-item-locations")
+                            },
+                            Action::AddToSidebar,
+                        ));
+                        if tab.selected_local_parent().is_some() {
+                            children.push(menu_item(
+                                fl!("pin-containing-folder"),
+                                Action::PinContainingFolder,
+                            ));
+                        }
                     }
                     children.push(menu::Item::Divider);
                     if tab.location.is_recents() {
@@ -515,6 +528,11 @@ pub fn dialog_menu(
             menu::items(
                 key_binds,
                 vec![
+                    menu_button_optional(
+                        fl!("folder-filter-input"),
+                        Action::FolderFilter,
+                        tab.can_filter_folder(),
+                    ),
                     menu::Item::Button(fl!("zoom-in"), None, Action::ZoomIn),
                     menu::Item::Button(fl!("default-size"), None, Action::ZoomDefault),
                     menu::Item::Button(fl!("zoom-out"), None, Action::ZoomOut),
@@ -555,6 +573,7 @@ pub fn menu_bar<'a>(
     modifiers: &Modifiers,
     key_binds: &HashMap<KeyBind, Action>,
     clipboard_paste_available: bool,
+    can_reopen_tab: bool,
 ) -> Element<'a, Message> {
     let sort_options = tab_opt.map(Tab::sort_options);
     let sort_item = |label, sort, dir| {
@@ -610,7 +629,18 @@ pub fn menu_bar<'a>(
                     fl!("file"),
                     vec![
                         menu::Item::Button(fl!("new-tab"), None, Action::TabNew),
+                        menu_button_optional(
+                            fl!("reopen-closed-tab"),
+                            Action::TabReopen,
+                            can_reopen_tab,
+                        ),
                         menu::Item::Button(fl!("new-window"), None, Action::WindowNew),
+                        menu::Item::Button(
+                            fl!("restore-workspace"),
+                            None,
+                            Action::RestoreWorkspace,
+                        ),
+                        menu::Item::Button(fl!("clear-workspace"), None, Action::ClearWorkspace),
                         menu::Item::Button(fl!("new-folder"), None, Action::NewFolder),
                         menu::Item::Button(fl!("new-file"), None, Action::NewFile),
                         menu_button_optional(
@@ -630,9 +660,18 @@ pub fn menu_bar<'a>(
                         menu::Item::Button(fl!("reload-folder"), None, Action::Reload),
                         menu::Item::Divider,
                         menu_button_optional(
-                            fl!("add-to-sidebar"),
+                            if selected > 1 {
+                                fl!("pin-item-locations")
+                            } else {
+                                fl!("pin-item-location")
+                            },
                             Action::AddToSidebar,
                             selected > 0,
+                        ),
+                        menu_button_optional(
+                            fl!("pin-containing-folder"),
+                            Action::PinContainingFolder,
+                            tab_opt.and_then(Tab::selected_local_parent).is_some(),
                         ),
                         menu::Item::Divider,
                         menu_button_optional(
@@ -662,6 +701,11 @@ pub fn menu_bar<'a>(
                 (
                     (fl!("view")),
                     vec![
+                        menu_button_optional(
+                            fl!("folder-filter-input"),
+                            Action::FolderFilter,
+                            tab_opt.is_some_and(Tab::can_filter_folder),
+                        ),
                         menu::Item::Button(fl!("zoom-in"), None, Action::ZoomIn),
                         menu::Item::Button(fl!("default-size"), None, Action::ZoomDefault),
                         menu::Item::Button(fl!("zoom-out"), None, Action::ZoomOut),
@@ -772,7 +816,7 @@ pub fn location_context_menu(ancestor_index: usize) -> Vec<menu::Tree<tab::Messa
             ),
             menu::Item::Divider,
             menu::Item::Button(
-                fl!("add-to-sidebar"),
+                fl!("pin-folder"),
                 None,
                 LocationMenuAction::AddToSidebar(ancestor_index),
             ),

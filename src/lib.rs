@@ -5,7 +5,7 @@ use cosmic::app::Settings;
 use cosmic::iced::Limits;
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::{env, fs, process};
+use std::{env, process};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -13,6 +13,8 @@ use crate::app::{App, Flags};
 use crate::config::{Config, State};
 use crate::location::Location;
 
+#[cfg(feature = "a11y")]
+mod accessible_responsive;
 pub mod app;
 mod archive;
 pub mod channel;
@@ -22,6 +24,7 @@ mod context_action;
 pub mod dialog;
 pub mod format_time;
 pub mod item;
+mod item_layout;
 mod key_bind;
 pub(crate) mod large_image;
 pub(crate) mod load_image;
@@ -33,12 +36,16 @@ pub mod mime_icon;
 mod mounter;
 mod mouse_area;
 pub mod operation;
+mod saved_search;
 pub mod scan;
+mod search_match;
 mod spawn_detached;
+mod storage;
 pub mod tab;
 mod thumbnail_cacher;
 mod thumbnailer;
 pub(crate) mod trash;
+mod workspace;
 mod zoom;
 
 pub(crate) type FxOrderMap<K, V> = ordermap::OrderMap<K, V, rustc_hash::FxBuildHasher>;
@@ -143,7 +150,8 @@ pub fn desktop() -> Result<(), Box<dyn std::error::Error>> {
         state,
         mode: app::Mode::Desktop,
         locations,
-        uris: Vec::new()
+        uris: Vec::new(),
+        explicit_launch: false,
     };
     cosmic::app::run::<App>(settings, flags)?;
 
@@ -177,38 +185,41 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut daemonize = std::io::stdin().is_terminal();
     let mut locations = Vec::new();
     let mut uris = Vec::new();
-    for arg in env::args().skip(1) {
-        let location = if &arg == "--no-daemon" {
+    let mut explicit_launch = false;
+    for arg in env::args_os().skip(1) {
+        if arg == "--no-daemon" {
             daemonize = false;
             continue;
-        } else if &arg == "--trash" {
+        }
+        explicit_launch = true;
+        let location = if arg == "--trash" {
             Location::Trash
-        } else if &arg == "--recents" {
+        } else if arg == "--recents" {
             if config.show_recents {
                 Location::Recents
             } else {
                 log::warn!("recents feature is disabled in config");
                 continue;
             }
-        } else if &arg == "--network" {
+        } else if arg == "--network" {
             Location::Network("network:///".to_string(), fl!("networks"), None)
         } else {
             //TODO: support more URLs
-            let path = match url::Url::parse(&arg) {
-                Ok(url) if url.scheme() == "file" => if let Ok(path) = url.to_file_path() { path } else {
+            let path = match arg.to_str().and_then(|arg| url::Url::parse(arg).ok()) {
+                Some(url) if url.scheme() == "file" => if let Ok(path) = url.to_file_path() { path } else {
                     log::warn!("invalid argument {arg:?}");
                     continue;
                 },
-                Ok(url) => {
+                Some(url) => {
                     uris.push(url);
                     continue;
                 }
                 _ => PathBuf::from(arg),
             };
-            match fs::canonicalize(&path) {
+            match std::path::absolute(&path) {
                 Ok(absolute) => Location::Path(absolute),
                 Err(err) => {
-                    log::warn!("failed to canonicalize {}: {}", path.display(), err);
+                    log::warn!("failed to resolve path {}: {}", path.display(), err);
                     continue;
                 }
             }
@@ -245,7 +256,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         state,
         mode: app::Mode::App,
         locations,
-        uris
+        uris,
+        explicit_launch,
     };
     cosmic::app::run::<App>(settings, flags)?;
 

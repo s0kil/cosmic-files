@@ -21,11 +21,11 @@ use cosmic::{Apply, Element, cosmic_theme, font, theme};
 use i18n_embed::LanguageLoader;
 use icu::datetime::{DateTimeFormatter, fieldsets};
 use mime_guess::{Mime, mime};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
@@ -36,51 +36,66 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
-use std::sync::{Arc, LazyLock, RwLock, atomic};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 use walkdir::WalkDir;
 
 use crate::app::{Action, PreviewItem, PreviewKind};
 use crate::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
 use crate::config::{
-    ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, TabConfig, ThumbCfg,
+    ContextActionPreset, ICON_SCALE_MAX, ICON_SIZE_GRID, IconSizes, ListDensity, TabConfig,
+    ThumbCfg,
 };
-use crate::dialog::DialogKind;
+use crate::dialog::{DialogItemFilter, DialogKind};
 use crate::format_time::{FormatTime, date_time_formatter, format_time, time_formatter};
 use crate::item::{
-    ChecksumState, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, SearchItem,
-    folder_name, item_from_path, item_from_search_item,
+    ChecksumState, DirSize, FileChecksums, Item, ItemMetadata, ItemThumbnail, item_from_path,
 };
+use crate::item_layout::ItemLayout;
 use crate::large_image::{
     LargeImageManager, decode_large_image, should_use_dedicated_worker, should_use_tiling,
 };
 use crate::localize::LANGUAGE_SORTER;
 use crate::location::{EditLocation, Location, SearchLocation};
-use crate::operation::{Controller, OperationError};
-use crate::scan::scan_search;
+use crate::operation::{Controller, ControllerState, OperationError};
+pub use crate::scan::{
+    SearchFilter, SearchKind, SearchModified, SearchPhase, SearchSource, SearchTraversal,
+};
+use crate::scan::{SearchRun, SearchUpdate};
+pub use crate::search_match::SearchOrder;
+use crate::search_match::{RankKey, SearchMatcher};
+use crate::storage::{StorageRequest, StorageRequests};
+use crate::thumbnail_cacher::PreviewRevision;
 use crate::trash::TrashItemSize;
 use crate::{FxOrderMap, fl, format_size, menu, mime_app, mouse_area};
+
+const LIST_NAME_MIN_WIDTH: f32 = 300.0;
+const LIST_MODIFIED_WIDTH: f32 = 200.0;
+const LIST_SIZE_WIDTH: f32 = 100.0;
+const LIST_FULL_MIN_WIDTH: f32 = LIST_NAME_MIN_WIDTH + LIST_MODIFIED_WIDTH + LIST_SIZE_WIDTH;
 
 pub const DOUBLE_CLICK_DURATION: Duration = Duration::from_millis(500);
 pub const HOVER_DURATION: Duration = Duration::from_millis(1600);
 pub const TYPE_SELECT_TIMEOUT: Duration = Duration::from_millis(1000);
-//TODO: best limit for search items
-const MAX_SEARCH_LATENCY: Duration = Duration::from_millis(20);
-const MAX_SEARCH_RESULTS: usize = 200;
 //TODO: configurable thumbnail size?
+const MAX_DIRECTORY_CHILDREN: usize = 10_000;
+const VISIBLE_CHILD_COUNT_JOBS: usize = 2;
 pub const THUMBNAIL_SIZE: u32 = (ICON_SIZE_GRID as u32) * (ICON_SCALE_MAX as u32);
 
 // Thumbnail generation semaphore - limits parallel thumbnail workers
 // Uses 4 workers for balanced throughput and memory usage
+pub(crate) static PREVIEW_WORKERS: LazyLock<usize> = LazyLock::new(|| num_cpus::get().clamp(1, 4));
 pub static THUMB_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
-    LazyLock::new(|| tokio::sync::Semaphore::const_new(num_cpus::get().min(4)));
+    LazyLock::new(|| tokio::sync::Semaphore::const_new(*PREVIEW_WORKERS));
 
 pub(crate) static SORT_OPTION_FALLBACK: LazyLock<FxHashMap<String, (HeadingOptions, bool)>> =
     LazyLock::new(|| {
-        FxHashMap::from_iter(dirs::download_dir().into_iter().map(|dir| {
+        FxHashMap::from_iter(dirs::download_dir().into_iter().map(|mut dir| {
+            dir.push("");
             (
-                Location::Path(dir).normalize().to_string(),
+                Location::Path(dir).to_string(),
                 (HeadingOptions::Modified, false),
             )
         }))
@@ -387,6 +402,9 @@ pub enum Message {
     GalleryPrevious,
     GalleryNext,
     GalleryToggle,
+    FolderFilterActivate,
+    FolderFilterInput(String),
+    FolderFilterClear,
     GoNext,
     GoPrevious,
     ItemDown,
@@ -397,6 +415,8 @@ pub enum Message {
     ItemUp,
     Location(Location),
     LocationUp,
+    StorageLocationResolved(u64, Option<NavigationOutcome>, Option<usize>),
+    StorageMetadata(u64, Vec<(PathBuf, fs::Metadata)>),
     Open(Option<PathBuf>),
     Reload,
     RightClick(Option<Point>, Option<usize>),
@@ -405,8 +425,15 @@ pub enum Message {
     Scroll(Viewport),
     ScrollTab(f32),
     ScrollToFocused,
-    SearchContext(Location, SearchContextWrapper),
-    SearchReady(bool),
+    SearchResults(Arc<SearchUpdate>),
+    SearchRow(Arc<SearchRowKey>, SearchRowInteraction),
+    SearchSubmit,
+    SearchDirectRetry,
+    SearchStop,
+    SearchSort(SearchOrder),
+    SearchFilter(SearchFilter),
+    SearchTraversal(SearchTraversal),
+    SearchMore,
     SelectAll,
     SelectFirst,
     SelectLast,
@@ -416,7 +443,7 @@ pub enum Message {
     ShiftPermissions(Option<(PathBuf, u32)>, u32, u32),
     SetSort(HeadingOptions, bool),
     TabComplete(PathBuf, Vec<(String, PathBuf)>),
-    Thumbnail(PathBuf, ItemThumbnail),
+    Thumbnail(widget::Id, PathBuf, Option<PreviewRevision>, ItemThumbnail),
     ToggleSort(HeadingOptions),
     Drop(Option<(Location, ClipboardPaste)>),
     DndHover(Location),
@@ -429,12 +456,47 @@ pub enum Message {
     HighlightDeactivate(usize),
     HighlightActivate(usize),
     DirectorySize(PathBuf, DirSize),
-    #[cfg(feature = "gvfs")]
-    DirectoryChildren(PathBuf, usize),
+    DirectoryChildren(widget::Id, PathBuf, Option<usize>),
     Checksums(PathBuf, ChecksumState),
     CalculateChecksums(PathBuf),
     CopyChecksum(String),
-    ImageDecoded(PathBuf, u32, u32, Vec<u8>, Option<(u32, u32)>, u64), // path, width, height, pixels, display_size, generation
+    ImageDecoded(PathBuf, u32, u32, Vec<u8>, Option<(u32, u32)>, u64),
+    ImageDecodeFailed(PathBuf, u64), // path, width, height, pixels, display_size, generation
+}
+
+#[derive(Clone, Debug)]
+pub enum NavigationOutcome {
+    Browse(Location, Option<PathBuf>),
+    Open(PathBuf),
+}
+
+fn resolve_navigation(
+    location: Location,
+    open_file: bool,
+    desktop: bool,
+) -> Option<NavigationOutcome> {
+    let (mut target, is_dir) = location.normalize_with_kind();
+    if open_file
+        && is_dir == Some(false)
+        && let Location::Path(path) = location
+    {
+        return Some(NavigationOutcome::Open(path));
+    }
+    if desktop && let Location::Path(path) = target {
+        return Some(NavigationOutcome::Open(path));
+    }
+    let mut selection = None;
+    if is_dir == Some(false)
+        && let Some(path) = target.path_opt()
+    {
+        let parent = path.parent()?;
+        if !parent.is_dir() {
+            return None;
+        }
+        selection = Some(path.clone());
+        target = target.with_path(parent.to_path_buf());
+    }
+    Some(NavigationOutcome::Browse(target, selection))
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -505,33 +567,181 @@ impl Mode {
     }
 }
 
-struct SearchContext {
-    results_rx: mpsc::Receiver<SearchItem>,
-    ready: Arc<atomic::AtomicBool>,
-    last_modified_opt: Arc<RwLock<Option<SystemTime>>>,
+pub struct SearchRowKey {
+    generation: u64,
+    path: PathBuf,
 }
 
-pub struct SearchContextWrapper(Option<SearchContext>);
-
-impl Clone for SearchContextWrapper {
-    fn clone(&self) -> Self {
-        Self(None)
+impl fmt::Debug for SearchRowKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchRowKey")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
     }
 }
 
-impl fmt::Debug for SearchContextWrapper {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SearchContextWrapper").finish()
+#[derive(Clone, Copy, Debug)]
+pub enum SearchRowInteraction {
+    Click,
+    DoubleClick,
+    Release,
+    MiddleClick,
+    RightClick(Option<Point>),
+    Highlight,
+    Unhighlight,
+}
+
+impl SearchRowInteraction {
+    fn message(self, index: usize) -> Message {
+        match self {
+            Self::Click => Message::Click(Some(index)),
+            Self::DoubleClick => Message::DoubleClick(Some(index)),
+            Self::Release => Message::ClickRelease(Some(index)),
+            Self::MiddleClick => Message::MiddleClick(index),
+            Self::RightClick(point) => Message::RightClick(point, Some(index)),
+            Self::Highlight => Message::HighlightActivate(index),
+            Self::Unhighlight => Message::HighlightDeactivate(index),
+        }
+    }
+
+    fn target(self, key: Option<&Arc<SearchRowKey>>, index: usize) -> Message {
+        match key {
+            Some(key) => Message::SearchRow(key.clone(), self),
+            None => self.message(index),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchStatus {
+    pub phase: SearchPhase,
+    pub source: SearchSource,
+    pub matched: usize,
+    pub shown: usize,
+    pub has_more: bool,
+    pub order: SearchOrder,
+    pub filter: SearchFilter,
+    pub traversal: SearchTraversal,
+    pub page: usize,
+}
+
+struct FolderFilter {
+    query: String,
+    matching: Option<FxHashSet<widget::Id>>,
+    original_scroll: Option<AbsoluteOffset>,
+}
+
+impl FolderFilter {
+    fn matches(&self, item: &Item) -> bool {
+        self.matching
+            .as_ref()
+            .is_none_or(|matching| matching.contains(&item.state.button_id))
+    }
+
+    fn apply(&mut self, items: &mut [Item], show_hidden: bool) {
+        let matcher = SearchMatcher::new(&self.query);
+        self.matching = (!matcher.is_empty()).then(|| {
+            items
+                .iter()
+                .filter(|item| {
+                    let name = item
+                        .path_opt()
+                        .and_then(|path| path.file_name())
+                        .unwrap_or_else(|| std::ffi::OsStr::new(&item.name));
+                    matcher.match_name(name).is_some()
+                })
+                .map(|item| item.state.button_id.clone())
+                .collect()
+        });
+        self.clear_filtered_selection(items, show_hidden);
+    }
+
+    fn clear_filtered_selection(&self, items: &mut [Item], show_hidden: bool) {
+        for item in items {
+            if !self.matches(item) || (!show_hidden && item.hidden) {
+                item.state.selected = false;
+                item.state.overlaps_drag_rect = false;
+                item.state.pos_opt.set(None);
+                item.state.rect_opt.set(None);
+            }
+        }
+    }
+}
+
+struct SearchState {
+    run: SearchRun,
+    phase: SearchPhase,
+    source: SearchSource,
+    matched: usize,
+    has_more: bool,
+    page: usize,
+    rows: Vec<RankKey>,
+    restore_selection: BTreeSet<PathBuf>,
+}
+
+impl SearchState {
+    fn new(location: &Location, sizes: IconSizes, order: SearchOrder) -> Option<Self> {
+        let Location::Search(scope, term, hidden, _) = location else {
+            return None;
+        };
+        let phase = if term.trim().is_empty() {
+            SearchPhase::Idle
+        } else {
+            SearchPhase::Scanning
+        };
+        Some(Self {
+            run: SearchRun::new(scope.clone(), term.clone(), *hidden, sizes, order),
+            phase,
+            source: SearchSource::Direct,
+            matched: 0,
+            has_more: false,
+            page: 1,
+            rows: Vec::new(),
+            restore_selection: BTreeSet::new(),
+        })
+    }
+
+    fn accepts(&self, update: &SearchUpdate) -> bool {
+        self.phase == SearchPhase::Scanning && self.run.generation == update.generation
+    }
+}
+
+impl Drop for SearchState {
+    fn drop(&mut self) {
+        self.run.cancel();
     }
 }
 
 // TODO when creating items, pass <Arc<SelectedItems>> to each item
 // as a drag data, so that when dnd is initiated, they are all included
+type ColumnSort = (HeadingOptions, bool, bool);
+
+struct SortedItems {
+    sort: ColumnSort,
+    indices: Arc<[usize]>,
+}
+
+struct VisibleItems {
+    sorted: Arc<[usize]>,
+    show_hidden: bool,
+    indices: Arc<[usize]>,
+}
+
+struct PlacedItems {
+    order: Arc<[usize]>,
+    layout: ItemLayout,
+}
+
 pub struct Tab {
     //TODO: make more items private
     pub location: Location,
     pub location_ancestors: Vec<(Location, String)>,
     pub location_title: String,
+    pub(crate) storage_scans: StorageRequests,
+    pub(crate) storage_error: Option<std::io::ErrorKind>,
+    storage_navigation: StorageRequests,
+    storage_metadata: StorageRequests,
+    pending_metadata: BTreeSet<PathBuf>,
     /// Breadcrumb whose context menu is open, drawn as active while it shows
     pub location_context_menu_index: Option<usize>,
     pub mode: Mode,
@@ -548,41 +758,86 @@ pub struct Tab {
     pub thumb_config: ThumbCfg,
     pub sort_name: HeadingOptions,
     pub sort_direction: bool,
+    pub(crate) reopened_sort_location: Option<Location>,
+    pub(crate) saved_search_id: Option<crate::saved_search::SavedSearchId>,
     pub gallery: bool,
     pub(crate) parent_item_opt: Option<Box<Item>>,
     pub(crate) items_opt: Option<Vec<Item>>,
+    sorted_items: RefCell<Option<SortedItems>>,
+    visible_items: RefCell<Option<VisibleItems>>,
+    placed_items: RefCell<Option<PlacedItems>>,
     pub dnd_hovered: Option<(Location, Instant)>,
     pub(crate) scrollable_id: widget::Id,
+    widget_namespace: u64,
     select_focus: Option<usize>,
     select_range: Option<(usize, usize)>,
     clicked: Option<usize>,
     selected_clicked: bool,
     last_right_click: Option<usize>,
-    search_context: Option<SearchContext>,
+    search: Option<SearchState>,
+    #[cfg(feature = "a11y")]
+    search_status_id: widget::Id,
+    pub(crate) dialog_item_filter: Option<Arc<DialogItemFilter>>,
+    folder_filter: Option<FolderFilter>,
+    folder_filter_id: widget::Id,
+    search_origin: Option<(Location, Vec<PathBuf>)>,
     date_time_formatter: DateTimeFormatter<fieldsets::YMDT>,
     time_formatter: DateTimeFormatter<fieldsets::T>,
     window_id: Option<window::Id>,
     large_image_manager: LargeImageManager,
+    gallery_requests: StorageRequests,
 }
 
-async fn calculate_dir_size(path: &Path, controller: Controller) -> Result<u64, OperationError> {
+fn count_directory_children(path: &Path, limit: usize) -> std::io::Result<Option<usize>> {
+    let mut count = 0;
+    for entry in fs::read_dir(path)?.take(limit + 1) {
+        entry?;
+        count += 1;
+    }
+    Ok((count <= limit).then_some(count))
+}
+
+fn needs_child_count(item: &Item) -> bool {
+    if item.state.directory_count_attempted || !item.state.allow_automatic_preview {
+        return false;
+    }
+    match &item.metadata {
+        ItemMetadata::Path {
+            metadata,
+            children_opt: None,
+            ..
+        } => metadata.is_dir(),
+        #[cfg(feature = "gvfs")]
+        ItemMetadata::GvfsPath {
+            is_dir: true,
+            children_opt: None,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+fn calculate_dir_size(
+    path: &Path,
+    controller: &Controller,
+    request: &StorageRequest,
+) -> Result<u64, OperationError> {
     let mut total = 0;
     for entry_res in WalkDir::new(path) {
-        controller
-            .check()
-            .await
-            .map_err(|s| OperationError::from_state(s, &controller))?;
-
-        //TODO: report more errors?
+        let state = if request.is_canceled() {
+            ControllerState::Cancelled
+        } else {
+            controller.state()
+        };
+        if state != ControllerState::Running {
+            return Err(OperationError::from_state(state, controller));
+        }
         if let Ok(entry) = entry_res
             && let Ok(metadata) = entry.metadata()
             && metadata.is_file()
         {
             total += metadata.len();
         }
-
-        // Yield in case this process takes a while.
-        tokio::task::yield_now().await;
     }
     Ok(total)
 }
@@ -626,20 +881,28 @@ impl Tab {
         scrollable_id: widget::Id,
         window_id: Option<window::Id>,
     ) -> Self {
+        static NEXT_WIDGET_NAMESPACE: AtomicU64 = AtomicU64::new(1);
         let location_str = location.to_string();
         let (sort_name, sort_direction) = sorting_options
             .and_then(|opts| opts.get(&location_str))
             .or_else(|| SORT_OPTION_FALLBACK.get(&location_str))
             .copied()
             .unwrap_or((HeadingOptions::Name, true));
-        let location = location.normalize();
+        let location = location.normalize_uri();
         let location_ancestors = location.ancestors();
         let location_title = location.title();
         let history = vec![location.clone()];
+        let search = SearchState::new(&location, config.icon_sizes, SearchOrder::Relevance);
+        let items_opt = search.as_ref().map(|_| Vec::new());
         Self {
             location,
             location_ancestors,
             location_title,
+            storage_scans: StorageRequests::default(),
+            storage_error: None,
+            storage_navigation: StorageRequests::default(),
+            storage_metadata: StorageRequests::default(),
+            pending_metadata: BTreeSet::new(),
             location_context_menu_index: None,
             mode: Mode::App,
             scroll_opt: None,
@@ -655,21 +918,34 @@ impl Tab {
             thumb_config,
             sort_name,
             sort_direction,
+            reopened_sort_location: None,
+            saved_search_id: None,
             gallery: false,
             parent_item_opt: None,
-            items_opt: None,
+            items_opt,
+            sorted_items: RefCell::new(None),
+            visible_items: RefCell::new(None),
+            placed_items: RefCell::new(None),
             scrollable_id,
+            widget_namespace: NEXT_WIDGET_NAMESPACE.fetch_add(1, AtomicOrdering::Relaxed),
             select_focus: None,
             select_range: None,
             clicked: None,
             dnd_hovered: None,
             selected_clicked: false,
             last_right_click: None,
-            search_context: None,
+            search,
+            #[cfg(feature = "a11y")]
+            search_status_id: widget::Id::unique(),
+            dialog_item_filter: None,
+            folder_filter: None,
+            folder_filter_id: widget::Id::unique(),
+            search_origin: None,
             date_time_formatter: date_time_formatter(config.military_time),
             time_formatter: time_formatter(config.military_time),
             window_id,
             large_image_manager: LargeImageManager::new(),
+            gallery_requests: StorageRequests::default(),
         }
     }
 
@@ -682,32 +958,83 @@ impl Tab {
         self.items_opt.as_ref()
     }
 
-    pub const fn items_opt_mut(&mut self) -> Option<&mut Vec<Item>> {
+    pub fn items_opt_mut(&mut self) -> Option<&mut Vec<Item>> {
+        self.invalidate_listing_order();
         self.items_opt.as_mut()
     }
 
+    pub(crate) fn invalidate_visible_order(&mut self) {
+        self.visible_items.get_mut().take();
+        self.placed_items.get_mut().take();
+    }
+
+    fn invalidate_listing_order(&mut self) {
+        self.sorted_items.get_mut().take();
+        self.invalidate_visible_order();
+    }
+
     pub fn set_items(&mut self, mut items: Vec<Item>) {
-        let highlighted = self
-            .items_opt
-            .as_ref()
-            .and_then(|items| items.iter().enumerate().find(|i| i.1.state.highlighted))
-            .map(|(i, _)| i);
-        let selected = self.selected_locations();
-        for item in &mut items {
-            item.state.selected = false;
-            if let Some(location) = &item.location_opt
-                && selected.contains(location)
-            {
-                item.state.selected = true;
+        self.invalidate_listing_order();
+        let previous = self.items_opt.as_deref().unwrap_or_default();
+        let location_at = |index| {
+            previous
+                .get(index)
+                .and_then(|item: &Item| item.location_opt.as_ref())
+        };
+        let focused_location = self.select_focus.and_then(location_at);
+        let clicked_location = self.clicked.and_then(location_at);
+        let context_location = self.last_right_click.and_then(location_at);
+        let range_locations = self
+            .select_range
+            .and_then(|(first, last)| location_at(first).zip(location_at(last)));
+        let highlighted = previous
+            .iter()
+            .find(|item| item.state.highlighted)
+            .and_then(|item| item.location_opt.as_ref());
+        let selected: FxHashSet<_> = self.selected_locations().into_iter().collect();
+        let mut focused = None;
+        let mut clicked = None;
+        let mut context = None;
+        let mut range_first = None;
+        let mut range_last = None;
+        for (index, item) in items.iter_mut().enumerate() {
+            let location = item.location_opt.as_ref();
+            item.state.selected = location.is_some_and(|location| selected.contains(location));
+            item.state.highlighted = location.is_some() && location == highlighted;
+            if location.is_some() {
+                if location == focused_location {
+                    focused = Some(index);
+                }
+                if location == clicked_location {
+                    clicked = Some(index);
+                }
+                if location == context_location {
+                    context = Some(index);
+                }
+            }
+            if let Some((first, last)) = range_locations {
+                if location == Some(first) {
+                    range_first = Some(index);
+                }
+                if location == Some(last) {
+                    range_last = Some(index);
+                }
             }
         }
-        self.items_opt = Some(items);
-        if let Some(i) = highlighted
-            .zip(self.items_opt.as_mut())
-            .and_then(|(h, items)| items.get_mut(h))
-        {
-            i.state.highlighted = true;
+        if let Some(filter) = &mut self.folder_filter {
+            filter.apply(&mut items, self.config.show_hidden);
+            let visible = |index: usize| {
+                Self::filter_allows_item(Some(filter), &items[index], self.config.show_hidden)
+            };
+            focused = focused.filter(|&index| visible(index));
+            range_first = range_first.filter(|&index| visible(index));
+            range_last = range_last.filter(|&index| visible(index));
         }
+        self.select_focus = focused;
+        self.clicked = clicked;
+        self.last_right_click = context;
+        self.select_range = range_first.zip(range_last);
+        self.items_opt = Some(items);
     }
 
     pub fn cut_selected(&mut self) {
@@ -731,12 +1058,34 @@ impl Tab {
         }
     }
 
+    pub(crate) fn selected_local_parent(&self) -> Option<&Path> {
+        let mut selected = self
+            .items_opt
+            .as_ref()?
+            .iter()
+            .filter(|item| item.state.selected);
+        let item = selected.next()?;
+        if selected.next().is_some() {
+            return None;
+        }
+        match &item.location_opt {
+            Some(Location::Path(path)) => path.parent(),
+            _ => None,
+        }
+    }
+
     pub fn selected_locations(&self) -> Vec<Location> {
         if let Some(ref items) = self.items_opt {
             items
                 .iter()
                 .filter_map(|item| {
-                    if item.state.selected {
+                    if item.state.selected
+                        && Self::filter_allows_item(
+                            self.folder_filter.as_ref(),
+                            item,
+                            self.config.show_hidden,
+                        )
+                    {
                         item.location_opt.clone()
                     } else {
                         None
@@ -751,11 +1100,11 @@ impl Tab {
     pub fn select_all(&mut self) {
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
-                if !self.config.show_hidden && item.hidden {
-                    item.state.selected = false;
-                    continue;
-                }
-                item.state.selected = true;
+                item.state.selected = (self.config.show_hidden || !item.hidden)
+                    && self
+                        .folder_filter
+                        .as_ref()
+                        .is_none_or(|filter| filter.matches(item));
             }
         }
     }
@@ -778,7 +1127,12 @@ impl Tab {
         self.select_focus = None;
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
-                item.state.selected = item.name == name;
+                item.state.selected = item.name == name
+                    && Self::filter_allows_item(
+                        self.folder_filter.as_ref(),
+                        item,
+                        self.config.show_hidden,
+                    );
                 if item.state.selected {
                     self.select_focus = Some(i);
                 }
@@ -813,6 +1167,8 @@ impl Tab {
                 items,
                 start,
                 self.sort_direction,
+                self.folder_filter.as_ref(),
+                self.config.show_hidden,
             );
 
             if self.select_focus.is_some() || single_char {
@@ -838,6 +1194,8 @@ impl Tab {
                 items,
                 start,
                 self.sort_direction,
+                self.folder_filter.as_ref(),
+                self.config.show_hidden,
             );
 
             return self.select_focus.is_some();
@@ -858,6 +1216,8 @@ impl Tab {
         items: &mut [Item],
         start: usize,
         forward: bool,
+        folder_filter: Option<&FolderFilter>,
+        show_hidden: bool,
     ) -> Option<usize> {
         // Order the search item so they begin at `start`.
         let Some((until, after)) = items.split_at_mut_checked(start) else {
@@ -871,7 +1231,8 @@ impl Tab {
             .iter_mut()
             .enumerate()
             .map(|(i, item)| (i + start, item))
-            .chain(until.iter_mut().enumerate());
+            .chain(until.iter_mut().enumerate())
+            .filter(|(_, item)| Self::filter_allows_item(folder_filter, item, show_hidden));
 
         if forward {
             Self::select_first_prefix_match(prefix_lower, search_items)
@@ -903,6 +1264,11 @@ impl Tab {
                 item.state.selected = false;
                 if let Some(path) = item.path_opt()
                     && paths.contains(path)
+                    && Self::filter_allows_item(
+                        self.folder_filter.as_ref(),
+                        item,
+                        self.config.show_hidden,
+                    )
                 {
                     item.state.selected = true;
                     self.select_focus = Some(i);
@@ -933,6 +1299,13 @@ impl Tab {
         if let Some(ref mut items) = self.items_opt {
             for (i, item) in items.iter_mut().enumerate() {
                 item.state.selected = false;
+                if !Self::filter_allows_item(
+                    self.folder_filter.as_ref(),
+                    item,
+                    self.config.show_hidden,
+                ) {
+                    continue;
+                }
                 let pos = match item.state.pos_opt.get() {
                     Some(some) => some,
                     None => continue,
@@ -964,6 +1337,13 @@ impl Tab {
     pub fn select_rect(&mut self, rect: Rectangle, mod_ctrl: bool, mod_shift: bool) {
         if let Some(ref mut items) = self.items_opt {
             for item in items.iter_mut() {
+                if !Self::filter_allows_item(
+                    self.folder_filter.as_ref(),
+                    item,
+                    self.config.show_hidden,
+                ) {
+                    continue;
+                }
                 let was_overlapped = item.state.overlaps_drag_rect;
                 item.state.overlaps_drag_rect = item
                     .state
@@ -1109,87 +1489,103 @@ impl Tab {
         last
     }
 
+    pub(crate) fn close_gallery(&mut self) {
+        self.gallery = false;
+        self.gallery_requests.cancel();
+        self.large_image_manager.cancel_decoding_except(None);
+        self.large_image_manager.clear_cache();
+    }
+
     fn trigger_async_decode(&mut self) -> Vec<Command> {
-        // Only trigger decode in gallery mode for the currently selected image
         if !self.gallery {
             return Vec::new();
         }
-
-        let Some(index) = self.select_focus else {
-            return Vec::new();
-        };
-
-        let Some(items) = &self.items_opt else {
-            return Vec::new();
-        };
-
-        let Some(item) = items.get(index) else {
-            return Vec::new();
-        };
-
-        let Some(ItemThumbnail::Image(_, original_dims)) = &item.thumbnail_opt else {
-            return Vec::new();
-        };
-
-        if let Some((w, h)) = original_dims
-            && !should_use_tiling(*w, *h)
+        let target = self
+            .select_focus
+            .and_then(|index| self.items_opt.as_ref()?.get(index))
+            .and_then(|item| {
+                let ItemThumbnail::Image(_, Some(dimensions)) = item.thumbnail_opt.as_ref()? else {
+                    return None;
+                };
+                should_use_tiling(dimensions.0, dimensions.1)
+                    .then_some((item.path_opt()?.clone(), *dimensions))
+            });
+        if self
+            .large_image_manager
+            .cancel_decoding_except(target.as_ref().map(|(path, _)| path.as_path()))
         {
-            return Vec::new();
+            self.gallery_requests.cancel();
         }
-
-        let Some(path) = item.path_opt() else {
+        let Some((path, dimensions)) = target else {
             return Vec::new();
         };
 
-        // Clone path to avoid borrow checker issues
-        let path = path.to_path_buf();
-
-        // Get display size for adaptive resolution
         let display_dimensions = self
             .size_opt
             .get()
             .map(|size| (size.width as u32, size.height as u32));
-
-        // Try to decode the image using LargeImageManager with adaptive resolution
-        let (should_decode, target_dimensions, generation) = self
-            .large_image_manager
-            .try_decode(&path, display_dimensions);
-        if should_decode {
-            vec![Command::Iced(
-                cosmic::iced::Task::perform(
-                    decode_large_image(path, target_dimensions),
-                    move |result| {
-                        result
-                            .map(|(path, width, height, pixels)| {
-                                Message::ImageDecoded(
-                                    path,
-                                    width,
-                                    height,
-                                    pixels,
-                                    display_dimensions,
-                                    generation,
-                                )
-                            })
-                            .unwrap_or_else(|| Message::AutoScroll(None))
-                    },
-                )
-                .into(),
-            )]
-        } else {
-            Vec::new()
+        let (should_decode, target_dimensions, generation) =
+            self.large_image_manager
+                .try_decode(&path, dimensions, display_dimensions);
+        if !should_decode {
+            return Vec::new();
         }
+
+        let request = self.gallery_requests.start();
+        vec![Command::Iced(
+            cosmic::Task::future(async move {
+                let decode = decode_large_image(path.clone(), target_dimensions);
+                tokio::select! {
+                    biased;
+                    _ = request.canceled() => Message::ImageDecodeFailed(path, generation),
+                    result = decode => match result {
+                        Some((path, width, height, pixels)) => Message::ImageDecoded(
+                            path, width, height, pixels, display_dimensions, generation,
+                        ),
+                        None => Message::ImageDecodeFailed(path, generation),
+                    }
+                }
+            })
+            .into(),
+        )]
     }
 
     pub fn change_location(&mut self, location: &Location, history_i_opt: Option<usize>) {
-        self.location = location.normalize();
+        if &self.location != location {
+            self.saved_search_id = None;
+        }
+        if self.gallery {
+            self.close_gallery();
+        }
+        self.storage_navigation.cancel();
+        self.storage_scans.cancel();
+        self.storage_metadata.cancel();
+        self.pending_metadata.clear();
+        self.storage_error = None;
+        let location_normalized = location.normalize_uri();
+        if location_normalized != self.location {
+            self.folder_filter = None;
+        }
+        self.location = location_normalized;
+        if self.reopened_sort_location.as_ref() != Some(&self.location) {
+            self.reopened_sort_location = None;
+        }
         self.location_ancestors = self.location.ancestors();
         self.location_title = self.location.title();
         self.edit_location = None;
         self.items_opt = None;
+        self.invalidate_listing_order();
         //TODO: remember scroll by location?
         self.scroll_opt = None;
         self.select_focus = None;
-        self.search_context = None;
+        let order = self
+            .search
+            .as_ref()
+            .map_or(SearchOrder::Relevance, |search| search.run.order);
+        self.restart_search(order, None, 1, false);
+        if self.search.is_none() {
+            self.search_origin = None;
+        }
         if let Some(history_i) = history_i_opt {
             // Navigating in history
             self.history_i = history_i;
@@ -1205,7 +1601,13 @@ impl Tab {
                         && let Location::Network(uri, ..) = location
                     {
                         remove = last_uri == uri;
-                    } else if let Some(last_path) = last_location.path_opt()
+                    } else if let Location::Search(last_scope, ..) = last_location
+                        && let Location::Search(scope, ..) = location
+                    {
+                        remove = last_scope == scope;
+                    } else if !matches!(last_location, Location::Search(..))
+                        && !matches!(location, Location::Search(..))
+                        && let Some(last_path) = last_location.path_opt()
                         && let Some(path) = location.path_opt()
                     {
                         remove = last_path == path;
@@ -1222,10 +1624,512 @@ impl Tab {
         }
     }
 
+    pub(crate) fn can_filter_folder(&self) -> bool {
+        self.search.is_none() && !matches!(self.mode, Mode::Desktop)
+    }
+
+    pub(crate) fn folder_filter_active(&self) -> bool {
+        self.folder_filter.is_some()
+    }
+
+    pub(crate) fn item_matches_filter(&self, item: &Item) -> bool {
+        self.folder_filter
+            .as_ref()
+            .is_none_or(|filter| filter.matches(item))
+    }
+
+    fn filter_allows_item(filter: Option<&FolderFilter>, item: &Item, show_hidden: bool) -> bool {
+        filter.is_none_or(|filter| filter.matches(item) && (show_hidden || !item.hidden))
+    }
+
+    fn filter_allows_index(&self, index: usize) -> bool {
+        self.items_opt
+            .as_ref()
+            .and_then(|items| items.get(index))
+            .is_some_and(|item| {
+                Self::filter_allows_item(self.folder_filter.as_ref(), item, self.config.show_hidden)
+            })
+    }
+
+    pub(crate) fn folder_filter_view(&self) -> Option<Element<'_, Message>> {
+        let filter = self.folder_filter.as_ref()?;
+        let cosmic_theme::Spacing {
+            space_xxs, space_s, ..
+        } = theme::spacing();
+        let input =
+            widget::text_input::search_input(fl!("folder-filter-input"), filter.query.as_str())
+                .id(self.folder_filter_id.clone())
+                .width(Length::Fill)
+                .on_input(Message::FolderFilterInput)
+                .on_clear(Message::FolderFilterClear);
+        Some(
+            widget::container(input)
+                .padding([space_xxs, space_s])
+                .into(),
+        )
+    }
+
+    pub(crate) fn remember_search_origin(&mut self) {
+        if self.search.is_none() {
+            let selection = self
+                .selected_locations()
+                .into_iter()
+                .filter_map(Location::into_path_opt)
+                .collect();
+            self.search_origin = Some((self.location.clone(), selection));
+        }
+    }
+
+    pub(crate) fn take_search_origin(&mut self) -> Option<(Location, Vec<PathBuf>)> {
+        let Location::Search(scope, ..) = &self.location else {
+            return None;
+        };
+        self.search_origin.take().or_else(|| {
+            let location = match scope {
+                SearchLocation::Path(path) => Location::Path(path.clone()),
+                SearchLocation::Recents => Location::Recents,
+                SearchLocation::Trash => Location::Trash,
+            };
+            Some((location, Vec::new()))
+        })
+    }
+
+    pub(crate) fn search_status(&self) -> Option<SearchStatus> {
+        self.search.as_ref().map(|search| SearchStatus {
+            phase: search.phase,
+            source: search.source,
+            matched: search.matched,
+            shown: search.rows.len(),
+            has_more: search.has_more,
+            order: search.run.order,
+            filter: search.run.filter,
+            traversal: search.run.traversal,
+            page: search.page,
+        })
+    }
+
+    pub(crate) fn search_controls(&self) -> Option<Element<'_, Message>> {
+        let status = self.search_status()?;
+        let search = self.search.as_ref()?;
+        let cosmic_theme::Spacing {
+            space_xxs, space_s, ..
+        } = theme::spacing();
+
+        let mut controls = Vec::<Element<'_, Message>>::with_capacity(4);
+        let scope = match &search.run.location {
+            SearchLocation::Path(path) => {
+                let traversals = [SearchTraversal::Recursive, SearchTraversal::CurrentFolder];
+                controls.push(
+                    widget::dropdown(
+                        vec![
+                            fl!("search-folder-and-subfolders"),
+                            fl!("search-current-folder-only"),
+                        ],
+                        traversals
+                            .iter()
+                            .position(|option| *option == status.traversal),
+                        move |index| Message::SearchTraversal(traversals[index]),
+                    )
+                    .into(),
+                );
+                fl!("search-by-name-in", location = path.display().to_string())
+            }
+            SearchLocation::Recents => fl!("search-by-name-in", location = fl!("recents")),
+            SearchLocation::Trash => fl!("search-by-name-in", location = fl!("trash")),
+        };
+
+        let orders = [
+            SearchOrder::Relevance,
+            SearchOrder::Name,
+            SearchOrder::Modified,
+        ];
+        let kinds = [SearchKind::Any, SearchKind::File, SearchKind::Folder];
+        let dates = [
+            SearchModified::Any,
+            SearchModified::Last24Hours,
+            SearchModified::Last7Days,
+            SearchModified::Last30Days,
+        ];
+        controls.extend([
+            widget::dropdown(
+                vec![
+                    fl!("search-relevance"),
+                    fl!("search-name-order"),
+                    fl!("search-modified-order"),
+                ],
+                orders.iter().position(|option| *option == status.order),
+                move |index| Message::SearchSort(orders[index]),
+            )
+            .into(),
+            widget::dropdown(
+                vec![
+                    fl!("search-any-kind"),
+                    fl!("file"),
+                    fl!("search-folder-kind"),
+                ],
+                kinds
+                    .iter()
+                    .position(|option| *option == status.filter.kind),
+                move |index| {
+                    Message::SearchFilter(SearchFilter {
+                        kind: kinds[index],
+                        ..status.filter
+                    })
+                },
+            )
+            .into(),
+            widget::dropdown(
+                vec![
+                    fl!("search-any-date"),
+                    fl!("search-last-24-hours"),
+                    fl!("search-last-7-days"),
+                    fl!("search-last-30-days"),
+                ],
+                dates
+                    .iter()
+                    .position(|option| *option == status.filter.modified),
+                move |index| {
+                    Message::SearchFilter(SearchFilter {
+                        modified: dates[index],
+                        ..status.filter
+                    })
+                },
+            )
+            .into(),
+        ]);
+
+        // Use ordinary rows and columns so the layout keeps child accessibility nodes.
+        let width = self.size_opt.get().map_or(0.0, |size| size.width);
+        let controls: Element<'_, Message> = if width >= 630.0 {
+            widget::row::with_children(controls)
+                .spacing(space_xxs)
+                .into()
+        } else {
+            let mut rows = widget::column::with_capacity(4).spacing(space_xxs);
+            let mut controls = controls.into_iter();
+            while let Some(first) = controls.next() {
+                let mut row = widget::row::with_capacity(2).spacing(space_xxs).push(first);
+                if width >= 320.0
+                    && let Some(second) = controls.next()
+                {
+                    row = row.push(second);
+                }
+                rows = rows.push(row);
+            }
+            rows.into()
+        };
+
+        let message = match status.phase {
+            SearchPhase::Idle => fl!("search-enter-filename"),
+            SearchPhase::Scanning => fl!(
+                "search-running",
+                shown = status.shown,
+                matched = status.matched
+            ),
+            SearchPhase::Complete if status.matched == 0 => fl!("no-results"),
+            SearchPhase::Complete => fl!(
+                "search-complete",
+                shown = status.shown,
+                matched = status.matched
+            ),
+            SearchPhase::Partial => fl!(
+                "search-partial",
+                shown = status.shown,
+                matched = status.matched
+            ),
+            SearchPhase::Stopped => fl!(
+                "search-stopped",
+                shown = status.shown,
+                matched = status.matched
+            ),
+            SearchPhase::Inaccessible => fl!("search-inaccessible"),
+            SearchPhase::Unavailable => fl!("search-unavailable"),
+        };
+        #[cfg(feature = "a11y")]
+        let status_text = {
+            let announcement = if status.phase == SearchPhase::Scanning {
+                fl!("search-running-announcement")
+            } else {
+                message.clone()
+            };
+            crate::mouse_area::MouseArea::new(widget::text::body(message).width(Length::Fill))
+                .a11y_status(self.search_status_id.clone(), announcement)
+        };
+        #[cfg(not(feature = "a11y"))]
+        let status_text = widget::text::body(message).width(Length::Fill);
+        let mut status_row = widget::row::with_capacity(3)
+            .align_y(Alignment::Center)
+            .spacing(space_xxs)
+            .push(status_text);
+        if status.page > 1 {
+            status_row = status_row.push(widget::text::caption(fl!(
+                "search-page",
+                page = status.page
+            )));
+        }
+        if status.phase == SearchPhase::Scanning {
+            status_row = status_row.push(
+                widget::button::standard(fl!("search-stop"))
+                    .id(widget::Id::new(format!(
+                        "tab-{}-search-stop",
+                        self.widget_namespace
+                    )))
+                    .on_press(Message::SearchStop),
+            );
+        }
+        if matches!(
+            status.phase,
+            SearchPhase::Stopped | SearchPhase::Inaccessible | SearchPhase::Unavailable
+        ) {
+            status_row = status_row
+                .push(widget::button::text(fl!("try-again")).on_press(Message::SearchSubmit));
+        }
+        if status.has_more && matches!(status.phase, SearchPhase::Complete | SearchPhase::Partial) {
+            status_row = status_row
+                .push(widget::button::text(fl!("search-more")).on_press(Message::SearchMore));
+        }
+
+        if status.source != SearchSource::Direct {
+            status_row = status_row.push(
+                widget::button::text(fl!("search-direct-retry"))
+                    .on_press(Message::SearchDirectRetry),
+            );
+        }
+        let provenance = match status.source {
+            SearchSource::Direct => None,
+            SearchSource::DirectIndexRebuild if status.phase == SearchPhase::Scanning => {
+                Some(fl!("search-index-rebuilding"))
+            }
+            SearchSource::DirectIndexRebuild => Some(fl!("search-index-built")),
+            SearchSource::Indexed {
+                entries,
+                age_seconds,
+            } => Some(fl!(
+                "search-index-provenance",
+                entries = entries,
+                age = age_seconds
+            )),
+            SearchSource::IndexDegraded => Some(fl!("search-index-degraded")),
+        };
+        let scope_text = widget::text::caption(scope).ellipsize(text::Ellipsize::Middle(
+            text::EllipsizeHeightLimit::Lines(1),
+        ));
+        let mut column = widget::column::with_capacity(4)
+            .spacing(space_xxs)
+            .push(scope_text);
+        if matches!(search.run.location, SearchLocation::Path(_))
+            && status.traversal == SearchTraversal::Recursive
+        {
+            column = column.push(widget::text::caption(fl!("search-traversal-limit")));
+        }
+        if let Some(provenance) = provenance {
+            column = column.push(widget::text::caption(provenance));
+        }
+        Some(
+            widget::container(column.push(controls).push(status_row))
+                .padding([space_xxs, space_s])
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
+    pub(crate) fn restore_search_selection(&mut self, paths: Vec<PathBuf>) {
+        if let Some(search) = &mut self.search {
+            search.restore_selection = paths.into_iter().collect();
+        }
+    }
+
+    pub(crate) fn restore_search_preferences(
+        &mut self,
+        preferences: crate::saved_search::SearchPreferences,
+    ) {
+        self.restart_search(preferences.order, None, 1, true);
+        if let Some(search) = &mut self.search {
+            search.run.filter = preferences.filter;
+            search.run.traversal = preferences.traversal;
+        }
+    }
+
+    pub(crate) fn set_dialog_item_filter(&mut self, filter: Option<Arc<DialogItemFilter>>) {
+        self.dialog_item_filter = filter;
+        if let Some(search) = &self.search {
+            self.restart_search(search.run.order, None, 1, true);
+        }
+    }
+
+    fn restart_search(
+        &mut self,
+        order: SearchOrder,
+        cursor: Option<RankKey>,
+        page: usize,
+        immediate: bool,
+    ) {
+        let previous = self.search.take();
+        self.search = SearchState::new(&self.location, self.config.icon_sizes, order);
+        if let Some(search) = &mut self.search {
+            if let Some(previous) = &previous
+                && previous.run.location == search.run.location
+            {
+                if search.phase != SearchPhase::Idle {
+                    search.run.filter = previous.run.filter;
+                }
+                search.run.traversal = previous.run.traversal;
+                if cursor.is_some() {
+                    search.run.filter_at = previous.run.filter_at;
+                }
+            }
+            search.run.dialog_filter = self.dialog_item_filter.clone();
+            search.run.cursor = cursor;
+            search.run.immediate = immediate;
+            search.page = page;
+            self.items_opt = Some(Vec::new());
+            self.invalidate_listing_order();
+            self.scroll_opt = None;
+            self.select_focus = None;
+            self.select_range = None;
+            self.clicked = None;
+            self.last_right_click = None;
+        }
+    }
+
+    fn current_search_row(&self, key: &SearchRowKey) -> Option<usize> {
+        let search = self.search.as_ref()?;
+        (search.run.generation == key.generation)
+            .then(|| search.rows.iter().position(|row| row.path() == key.path))
+            .flatten()
+    }
+
+    pub(crate) fn click_index(&self, message: &Message) -> Option<usize> {
+        match message {
+            Message::Click(index) => *index,
+            Message::SearchRow(key, SearchRowInteraction::Click) => self.current_search_row(key),
+            _ => None,
+        }
+    }
+
+    fn apply_search_update(&mut self, update: &SearchUpdate) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if !search.accepts(update) {
+            return;
+        }
+
+        let old_items = self.items_opt.take().unwrap_or_default();
+        let mut new_indices = vec![None; old_items.len()];
+        let mut by_path: HashMap<_, _> = search
+            .rows
+            .drain(..)
+            .zip(old_items)
+            .enumerate()
+            .map(|(index, (rank, item))| (rank.path().to_path_buf(), (index, item)))
+            .collect();
+        let mut items = Vec::with_capacity(update.rows.len());
+        let mut restored_focus = None;
+        for row in &update.rows {
+            let path = row.rank.path();
+            let item = if let Some((index, item)) = by_path.remove(path) {
+                new_indices[index] = Some(items.len());
+                Some(item)
+            } else {
+                row.item.lock().unwrap().take()
+            };
+            if let Some(mut item) = item {
+                if search.restore_selection.remove(path) {
+                    item.state.selected = true;
+                    restored_focus = Some(items.len());
+                }
+                items.push(item);
+                search.rows.push(row.rank.clone());
+            }
+        }
+        let remap = |index: usize| new_indices.get(index).copied().flatten();
+        self.select_focus = self.select_focus.and_then(remap).or(restored_focus);
+        self.select_range = self
+            .select_range
+            .and_then(|(start, end)| Some((remap(start)?, remap(end)?)));
+        self.clicked = self.clicked.and_then(remap);
+        self.last_right_click = self.last_right_click.and_then(remap);
+        self.items_opt = Some(items);
+        search.phase = update.phase;
+        search.source = update.source;
+        search.matched = update.matched;
+        search.has_more = update.has_more;
+        log::trace!(
+            "search apply generation={} phase={:?} source={:?} matched={} visible={} first_tier={:?} elapsed={:?}",
+            update.generation,
+            update.phase,
+            update.source,
+            update.matched,
+            search.rows.len(),
+            search.rows.first().map(RankKey::quality),
+            search.run.elapsed()
+        );
+        self.invalidate_listing_order();
+    }
+
+    pub(crate) fn apply_scan_location(
+        &mut self,
+        location: Location,
+        ancestors: Vec<(Location, String)>,
+        title: String,
+    ) {
+        self.location = location;
+        self.location_ancestors = ancestors;
+        self.location_title = title;
+        if let Some(current) = self.history.get_mut(self.history_i) {
+            current.clone_from(&self.location);
+        }
+    }
+
+    pub(crate) fn refresh_metadata(&mut self, paths: Vec<PathBuf>) -> cosmic::Task<Message> {
+        self.pending_metadata.extend(paths);
+        if self.pending_metadata.is_empty() || self.storage_metadata.is_pending() {
+            return cosmic::Task::none();
+        }
+        let paths = std::mem::take(&mut self.pending_metadata);
+        let location = self.location.clone();
+        let request = self.storage_metadata.start();
+        let id = request.id();
+        cosmic::Task::future(async move {
+            let metadata = request
+                .run_background(&location, "watcher-metadata", move || {
+                    paths
+                        .into_iter()
+                        .filter_map(|path| {
+                            fs::metadata(&path).ok().map(|metadata| (path, metadata))
+                        })
+                        .collect()
+                })
+                .await
+                .unwrap_or_default();
+            Message::StorageMetadata(id, metadata)
+        })
+    }
+
+    fn queue_storage_navigation(
+        &mut self,
+        location: Location,
+        history_index: Option<usize>,
+        resolve: impl FnOnce() -> Option<NavigationOutcome> + Send + 'static,
+    ) -> Command {
+        let request = self.storage_navigation.start();
+        let id = request.id();
+        Command::Iced(
+            cosmic::Task::future(async move {
+                let outcome = request.run(&location, "navigate", resolve).await.flatten();
+                Message::StorageLocationResolved(id, outcome, history_index)
+            })
+            .into(),
+        )
+    }
+
     pub fn update(&mut self, message: Message, modifiers: Modifiers) -> Vec<Command> {
         let mut commands = Vec::new();
         let mut cd = None;
         let mut history_i_opt = None;
+        let mut navigation_outcome = None;
+        let mut open_file_destination = false;
         let mod_ctrl = modifiers.contains(Modifiers::CTRL) && self.mode.multiple();
         let mod_shift = modifiers.contains(Modifiers::SHIFT) && self.mode.multiple();
         match message {
@@ -1236,6 +2140,7 @@ impl Tab {
                 commands.push(Command::AutoScroll(auto_scroll));
             }
             Message::ClickRelease(click_i_opt) => {
+                let click_i_opt = click_i_opt.filter(|&index| self.filter_allows_index(index));
                 // Single click to open.
                 if !mod_ctrl && self.config.single_click {
                     let mut paths_to_open = Vec::new();
@@ -1280,6 +2185,7 @@ impl Tab {
                 self.clicked = None;
             }
             Message::DoubleClick(click_i_opt) => {
+                let click_i_opt = click_i_opt.filter(|&index| self.filter_allows_index(index));
                 if let Some(clicked_item) = self
                     .items_opt
                     .as_ref()
@@ -1301,6 +2207,7 @@ impl Tab {
                 }
             }
             Message::Click(click_i_opt) => {
+                let click_i_opt = click_i_opt.filter(|&index| self.filter_allows_index(index));
                 self.selected_clicked = false;
                 self.edit_location = None;
                 if click_i_opt.is_none() {
@@ -1436,6 +2343,18 @@ impl Tab {
                         Instant::now(),
                     ));
                 }
+                if show_hidden_changed
+                    && let Some(filter) = &self.folder_filter
+                    && let Some(items) = &mut self.items_opt
+                {
+                    filter.clear_filtered_selection(items, self.config.show_hidden);
+                    if self
+                        .select_focus
+                        .is_some_and(|index| !self.filter_allows_index(index))
+                    {
+                        self.select_focus = None;
+                    }
+                }
                 // Unhighlight all items when config changes
                 if let Some(ref mut items) = self.items_opt {
                     for item in items.iter_mut() {
@@ -1563,36 +2482,43 @@ impl Tab {
                         match typed.trim().parse::<url::Url>() {
                             Ok(url) if url.scheme() != "file" && url.has_host() => {
                                 let uri = url.as_str().to_string();
-                                edit_location =
-                                    Location::Network(uri.clone(), uri, None).normalize().into();
+                                edit_location = Location::Network(uri.clone(), uri, None)
+                                    .normalize_uri()
+                                    .into();
                                 typed_uri = true;
                             }
                             Err(_) if matches!(edit_location.location, Location::Network(..)) => {
-                                edit_location =
-                                    Location::Path(PathBuf::from(typed)).normalize().into();
+                                edit_location = Location::Path(PathBuf::from(typed)).into();
                             }
                             _ => {}
                         }
                     }
 
-                    // Select first completion if current location does not exist
-                    if edit_location.selected.is_none()
-                        && edit_location
-                            .completions
-                            .as_ref()
-                            .is_some_and(|completions| !completions.is_empty())
-                        && edit_location
-                            .location
-                            .path_opt()
-                            .is_some_and(|path| !path.exists())
-                    {
-                        edit_location.selected = Some(0);
-                    }
+                    let desktop = matches!(self.mode, Mode::Desktop);
+                    commands.push(self.queue_storage_navigation(
+                        edit_location.location.clone(),
+                        None,
+                        move || {
+                            // Prefer an existing exact path over a completion.
+                            if edit_location.selected.is_none()
+                                && edit_location
+                                    .completions
+                                    .as_ref()
+                                    .is_some_and(|completions| !completions.is_empty())
+                                && edit_location
+                                    .location
+                                    .path_opt()
+                                    .is_some_and(|path| !path.exists())
+                            {
+                                edit_location.selected = Some(0);
+                            }
 
-                    cd = edit_location.resolve();
-                    if cd.is_none() && typed_uri {
-                        cd = Some(edit_location.location);
-                    }
+                            let location = edit_location
+                                .resolve()
+                                .or_else(|| typed_uri.then_some(edit_location.location))?;
+                            resolve_navigation(location, false, desktop)
+                        },
+                    ));
                 }
             }
             Message::EditLocationTab => {
@@ -1687,9 +2613,10 @@ impl Tab {
                 if let Some(indices) = self.column_sort() {
                     for (_, item) in &indices {
                         if item.state.selected && item.can_gallery() {
-                            self.gallery = !self.gallery;
-
                             if self.gallery {
+                                self.close_gallery();
+                            } else {
+                                self.gallery = true;
                                 commands.extend(self.trigger_async_decode());
                             }
                             break;
@@ -1991,18 +2918,42 @@ impl Tab {
                 }
             }
             Message::Location(location) => {
-                // Workaround to support favorited files
-                match &location {
-                    Location::Path(path) => {
-                        if path.is_dir() {
-                            cd = Some(location);
-                        } else {
-                            commands.push(Command::OpenFile(vec![path.clone()]));
+                // Navigation from a favorite still opens a file favorite.
+                open_file_destination = matches!(location, Location::Path(..));
+                cd = Some(location);
+            }
+            Message::StorageMetadata(id, metadata) => {
+                if self.storage_metadata.complete(id) {
+                    if !metadata.is_empty() {
+                        self.invalidate_listing_order();
+                    }
+                    let mut metadata: BTreeMap<_, _> = metadata.into_iter().collect();
+                    for item in self.items_opt.iter_mut().flatten() {
+                        if let Some(path) = item.path_opt()
+                            && let Some(replacement) = metadata.remove(path)
+                            && let ItemMetadata::Path {
+                                metadata,
+                                children_opt,
+                                ..
+                            } = &mut item.metadata
+                        {
+                            let changed = PreviewRevision::from_metadata(metadata)
+                                != PreviewRevision::from_metadata(&replacement);
+                            *metadata = replacement;
+                            if changed {
+                                *children_opt = None;
+                                item.state.directory_count_attempted = false;
+                                item.reset_automatic_preview(self.config.icon_sizes);
+                            }
                         }
                     }
-                    _ => {
-                        cd = Some(location);
-                    }
+                    commands.push(Command::Iced(self.refresh_metadata(Vec::new()).into()));
+                }
+            }
+            Message::StorageLocationResolved(id, outcome, history_index) => {
+                if self.storage_navigation.complete(id) {
+                    navigation_outcome = outcome;
+                    history_i_opt = history_index;
                 }
             }
             Message::LocationUp => {
@@ -2017,11 +2968,8 @@ impl Tab {
             Message::Open(path_opt) => {
                 match path_opt {
                     Some(path) => {
-                        if path.is_dir() {
-                            cd = Some(Location::Path(path));
-                        } else {
-                            commands.push(Command::OpenFile(vec![path]));
-                        }
+                        open_file_destination = true;
+                        cd = Some(Location::Path(path));
                     }
                     // Open selected items
                     None => {
@@ -2113,6 +3061,7 @@ impl Tab {
                 ));
             }
             Message::RightClick(_point_opt, click_i_opt) => {
+                let click_i_opt = click_i_opt.filter(|&index| self.filter_allows_index(index));
                 if mod_ctrl || mod_shift {
                     self.update(Message::Click(click_i_opt), modifiers);
                 }
@@ -2129,6 +3078,9 @@ impl Tab {
                 self.last_right_click = click_i_opt;
             }
             Message::MiddleClick(click_i) => {
+                if !self.filter_allows_index(click_i) {
+                    return commands;
+                }
                 if mod_ctrl || mod_shift {
                     self.update(Message::Click(Some(click_i)), modifiers);
                 } else {
@@ -2214,63 +3166,132 @@ impl Tab {
                     ));
                 }
             }
-            Message::SearchContext(location, context) => {
-                if location == self.location {
-                    self.search_context = context.0;
-                } else {
-                    log::warn!(
-                        "search context provided for {:?} instead of {:?}",
-                        location,
-                        self.location
-                    );
+            Message::FolderFilterActivate => {
+                if self.can_filter_folder() {
+                    self.folder_filter.get_or_insert_with(|| FolderFilter {
+                        query: String::new(),
+                        matching: None,
+                        original_scroll: self.scroll_opt,
+                    });
+                    commands.push(Command::Iced(
+                        widget::text_input::focus(self.folder_filter_id.clone()).into(),
+                    ));
                 }
             }
-            Message::SearchReady(finished) => {
-                if let Some(context) = &mut self.search_context {
+            Message::FolderFilterInput(query) => {
+                if let Some(filter) = &mut self.folder_filter
+                    && filter.query != query
+                {
+                    filter.query = query;
                     if let Some(items) = &mut self.items_opt {
-                        if finished || context.ready.swap(false, atomic::Ordering::SeqCst) {
-                            let duration = Instant::now();
-                            while let Ok(search_item) = context.results_rx.try_recv() {
-                                //TODO: combine this with column_sort logic, they must match!
-                                let index =
-                                    if let SearchItem::Path(_, _, ref metadata) = search_item {
-                                        let item_modified = metadata.modified().ok();
-                                        match items.binary_search_by(|other| {
-                                            item_modified.cmp(&other.metadata.modified())
-                                        }) {
-                                            Ok(index) => index,
-                                            Err(index) => index,
-                                        }
-                                    } else {
-                                        items.len()
-                                    };
-
-                                if index < MAX_SEARCH_RESULTS {
-                                    //TODO: use correct IconSizes
-                                    let item =
-                                        item_from_search_item(search_item, IconSizes::default());
-                                    items.insert(index, item);
-                                }
-                                // Ensure that updates make it to the GUI in a timely manner
-                                if !finished && duration.elapsed() >= MAX_SEARCH_LATENCY {
-                                    break;
-                                }
-                            }
-                        }
-                        if items.len() >= MAX_SEARCH_RESULTS {
-                            items.truncate(MAX_SEARCH_RESULTS);
-                            if let Some(last_modified) =
-                                items.last().and_then(|item| item.metadata.modified())
-                            {
-                                *context.last_modified_opt.write().unwrap() = Some(last_modified);
-                            }
-                        }
-                    } else {
-                        log::warn!("search ready but items array is empty");
+                        filter.apply(items, self.config.show_hidden);
+                    }
+                    if self
+                        .select_focus
+                        .is_some_and(|index| !self.filter_allows_index(index))
+                    {
+                        self.select_focus = None;
+                    }
+                    self.select_range = None;
+                    self.clicked = None;
+                    self.last_right_click = None;
+                    self.invalidate_visible_order();
+                    self.scroll_opt = None;
+                }
+            }
+            Message::FolderFilterClear => {
+                if let Some(filter) = self.folder_filter.take() {
+                    self.invalidate_visible_order();
+                    self.scroll_opt = filter.original_scroll;
+                    if let Some(offset) = self.scroll_opt {
+                        commands.push(Command::Iced(
+                            scrollable::scroll_to(
+                                self.scrollable_id.clone(),
+                                AbsoluteOffset {
+                                    x: Some(offset.x),
+                                    y: Some(offset.y),
+                                },
+                            )
+                            .into(),
+                        ));
+                    }
+                    if let Some(id) = self.select_focus_id() {
+                        commands.push(Command::Iced(widget::button::focus(id).into()));
                     }
                 }
-                if finished {
-                    self.search_context = None;
+            }
+            Message::SearchResults(update) => self.apply_search_update(&update),
+            Message::SearchRow(key, interaction) => {
+                if let Some(index) = self.current_search_row(&key) {
+                    return self.update(interaction.message(index), modifiers);
+                }
+            }
+            Message::SearchSubmit => {
+                if let Some(search) = &self.search
+                    && search.phase != SearchPhase::Idle
+                    && (search.phase != SearchPhase::Scanning || !search.run.immediate)
+                {
+                    self.restart_search(search.run.order, None, 1, true);
+                }
+            }
+            Message::SearchDirectRetry => {
+                if let Some(search) = &self.search
+                    && search.phase != SearchPhase::Idle
+                {
+                    self.restart_search(search.run.order, None, 1, true);
+                    if let Some(search) = &mut self.search {
+                        search.run.force_direct = true;
+                    }
+                }
+            }
+            Message::SearchStop => {
+                if let Some(search) = &mut self.search
+                    && search.phase == SearchPhase::Scanning
+                {
+                    search.run.cancel();
+                    search.phase = SearchPhase::Stopped;
+                    log::trace!("search stopped generation={}", search.run.generation);
+                }
+            }
+            Message::SearchSort(order) => {
+                if self
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| search.run.order != order)
+                {
+                    self.saved_search_id = None;
+                    self.restart_search(order, None, 1, true);
+                }
+            }
+            Message::SearchFilter(filter) => {
+                if let Some(search) = &self.search
+                    && search.run.filter != filter
+                {
+                    self.saved_search_id = None;
+                    self.restart_search(search.run.order, None, 1, true);
+                    if let Some(search) = &mut self.search {
+                        search.run.filter = filter;
+                    }
+                }
+            }
+            Message::SearchTraversal(traversal) => {
+                if let Some(search) = &self.search
+                    && search.run.traversal != traversal
+                {
+                    self.saved_search_id = None;
+                    self.restart_search(search.run.order, None, 1, true);
+                    if let Some(search) = &mut self.search {
+                        search.run.traversal = traversal;
+                    }
+                }
+            }
+            Message::SearchMore => {
+                if let Some(search) = &self.search
+                    && matches!(search.phase, SearchPhase::Complete | SearchPhase::Partial)
+                    && search.has_more
+                    && let Some(cursor) = search.rows.last().cloned()
+                {
+                    self.restart_search(search.run.order, Some(cursor), search.page + 1, true);
                 }
             }
             Message::SelectAll => {
@@ -2360,7 +3381,7 @@ impl Tab {
                     self.sort_direction = dir;
                     if !matches!(self.location, Location::Desktop(..)) {
                         commands.push(Command::SetSort(
-                            self.location.normalize().to_string(),
+                            self.location.to_string(),
                             heading_option,
                             self.sort_direction,
                         ));
@@ -2377,11 +3398,19 @@ impl Tab {
                     ));
                 }
             }
-            Message::Thumbnail(path, thumbnail) => {
+            Message::Thumbnail(id, path, source, thumbnail) => {
                 if let Some(ref mut items) = self.items_opt {
                     let location = Location::Path(path);
                     for item in items.iter_mut() {
-                        if item.location_opt.as_ref() == Some(&location) {
+                        if item.state.button_id == id
+                            && item.location_opt.as_ref() == Some(&location)
+                            && match &item.metadata {
+                                ItemMetadata::Path { metadata, .. } => {
+                                    source == Some(PreviewRevision::from_metadata(metadata))
+                                }
+                                _ => source.is_none(),
+                            }
+                        {
                             let handle_opt = match &thumbnail {
                                 ItemThumbnail::NotImage => None,
                                 ItemThumbnail::Image(handle, _) => Some(widget::icon::Handle::new(
@@ -2404,6 +3433,11 @@ impl Tab {
                             break;
                         }
                     }
+                }
+            }
+            Message::ImageDecodeFailed(path, generation) => {
+                if self.gallery {
+                    self.large_image_manager.fail_if_current(path, generation);
                 }
             }
             Message::ImageDecoded(path, width, height, pixels, display_size, generation) => {
@@ -2429,7 +3463,7 @@ impl Tab {
 
                     if !matches!(self.location, Location::Desktop(..)) {
                         commands.push(Command::SetSort(
-                            self.location.normalize().to_string(),
+                            self.location.to_string(),
                             heading_option,
                             heading_sort,
                         ));
@@ -2522,18 +3556,29 @@ impl Tab {
                     }
                 }
             }
-            #[cfg(feature = "gvfs")]
-            Message::DirectoryChildren(path, children) => {
-                if let Some(ref mut items) = self.items_opt {
-                    for item in items.iter_mut() {
-                        if item.path_opt() == Some(&path) {
-                            if let ItemMetadata::GvfsPath { children_opt, .. } = &mut item.metadata
-                            {
-                                *children_opt = Some(children);
-                            }
-                            break;
+            Message::DirectoryChildren(id, path, children) => {
+                let mut updated = false;
+                if let Some(item) = self.items_opt.as_mut().and_then(|items| {
+                    items
+                        .iter_mut()
+                        .find(|item| item.state.button_id == id && item.path_opt() == Some(&path))
+                }) {
+                    item.state.directory_count_attempted = true;
+                    match &mut item.metadata {
+                        ItemMetadata::Path { children_opt, .. } => {
+                            *children_opt = children;
+                            updated = children.is_some();
                         }
+                        #[cfg(feature = "gvfs")]
+                        ItemMetadata::GvfsPath { children_opt, .. } => {
+                            *children_opt = children;
+                            updated = children.is_some();
+                        }
+                        _ => {}
                     }
+                }
+                if updated && self.sort_name == HeadingOptions::Size {
+                    self.invalidate_listing_order();
                 }
             }
             Message::Checksums(path, checksum_state) => {
@@ -2600,55 +3645,58 @@ impl Tab {
             ));
         }
 
-        // Change directory if requested
-        if let Some(mut location) = cd {
-            location = location.normalize();
-            if matches!(self.mode, Mode::Desktop) {
-                match location {
-                    Location::Path(path) => {
-                        commands.push(Command::OpenFile(vec![path]));
-                    }
-                    Location::Trash => {
-                        commands.push(Command::OpenTrash);
-                    }
-                    _ => {}
-                }
+        if let Some(location) = cd {
+            // Search is scoped to an already chosen location and has its own
+            // worker. Virtual locations also require no path classification.
+            if !matches!(location, Location::Search(..))
+                && (location.path_opt().is_some() || matches!(location, Location::Network(..)))
+            {
+                let desktop = matches!(self.mode, Mode::Desktop);
+                commands.push(self.queue_storage_navigation(
+                    location.clone(),
+                    history_i_opt,
+                    move || resolve_navigation(location, open_file_destination, desktop),
+                ));
             } else {
-                // Select parent if location is not directory
-                let mut selected_paths = None;
-                if let Some(path) = location.path_opt()
-                    && !path.is_dir()
-                    && let Some(parent) = path.parent()
-                {
-                    selected_paths = Some(vec![path.clone()]);
-                    location = location.with_path(parent.to_path_buf());
-                }
-                if location != self.location || selected_paths.is_some() {
-                    if location.path_opt().is_none_or(|path| path.is_dir()) {
-                        if selected_paths.is_none() {
-                            selected_paths =
-                                self.location.path_opt().map(|path| vec![path.clone()]);
-                        }
-                        self.change_location(&location, history_i_opt);
-                        commands.push(Command::ChangeLocation(
-                            self.title(),
-                            location,
-                            selected_paths,
-                        ));
-                    } else {
-                        log::warn!("tried to cd to {location:?} which is not a directory");
-                    }
-                }
+                self.storage_navigation.cancel();
+                navigation_outcome = Some(NavigationOutcome::Browse(location, None));
             }
+        }
+
+        match navigation_outcome {
+            Some(NavigationOutcome::Open(path)) => commands.push(Command::OpenFile(vec![path])),
+            Some(NavigationOutcome::Browse(Location::Trash, _))
+                if matches!(self.mode, Mode::Desktop) =>
+            {
+                commands.push(Command::OpenTrash);
+            }
+            Some(NavigationOutcome::Browse(location, selected))
+                if !matches!(self.mode, Mode::Desktop)
+                    && (location != self.location || selected.is_some()) =>
+            {
+                let selected_paths = selected
+                    .or_else(|| self.location.path_opt().cloned())
+                    .map(|path| vec![path]);
+                self.change_location(&location, history_i_opt);
+                commands.push(Command::ChangeLocation(
+                    self.title(),
+                    location,
+                    selected_paths,
+                ));
+            }
+            _ => {}
         }
 
         commands
     }
 
     pub(crate) const fn sort_options(&self) -> (HeadingOptions, bool, bool) {
-        match self.location {
-            Location::Search(..) => (HeadingOptions::Modified, false, false),
-            _ => (
+        match &self.search {
+            Some(search) if matches!(search.run.order, SearchOrder::Modified) => {
+                (HeadingOptions::Modified, false, false)
+            }
+            Some(_) => (HeadingOptions::Name, true, false),
+            None => (
                 self.sort_name,
                 self.sort_direction,
                 self.config.folders_first,
@@ -2656,11 +3704,139 @@ impl Tab {
         }
     }
 
+    fn sorted_indices(&self) -> Option<Arc<[usize]>> {
+        let sort = self.sort_options();
+        if let Some(cached) = self.sorted_items.borrow().as_ref()
+            && cached.sort == sort
+        {
+            return Some(cached.indices.clone());
+        }
+
+        let started = Instant::now();
+        let indices: Arc<[usize]> = self
+            .sort_items()?
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        log::trace!(
+            "listing phase=sort items={} view_us={}",
+            indices.len(),
+            started.elapsed().as_micros()
+        );
+        self.sorted_items.replace(Some(SortedItems {
+            sort,
+            indices: indices.clone(),
+        }));
+        Some(indices)
+    }
+
+    fn visible_indices(&self) -> Option<Arc<[usize]>> {
+        let sorted = self.sorted_indices()?;
+        let show_hidden = self.config.show_hidden;
+        if let Some(cached) = self.visible_items.borrow().as_ref()
+            && Arc::ptr_eq(&cached.sorted, &sorted)
+            && cached.show_hidden == show_hidden
+        {
+            return Some(cached.indices.clone());
+        }
+
+        let items = self.items_opt.as_ref()?;
+        let indices: Arc<[usize]> = sorted
+            .iter()
+            .copied()
+            .filter(|index| {
+                let item = &items[*index];
+                (show_hidden || !item.hidden) && self.item_matches_filter(item)
+            })
+            .collect();
+
+        self.visible_items.replace(Some(VisibleItems {
+            sorted,
+            show_hidden,
+            indices: indices.clone(),
+        }));
+        Some(indices)
+    }
+
     fn column_sort(&self) -> Option<Vec<(usize, &Item)>> {
+        let items = self.items_opt.as_ref()?;
+        let order = self.visible_indices()?;
+        Some(order.iter().map(|&index| (index, &items[index])).collect())
+    }
+
+    fn place_items(&self, layout: ItemLayout, order: &Arc<[usize]>, items: &[Item]) {
+        if let Some(cached) = self.placed_items.borrow().as_ref()
+            && cached.layout == layout
+            && Arc::ptr_eq(&cached.order, order)
+        {
+            return;
+        }
+
+        let started = Instant::now();
+        for item in items {
+            item.state.pos_opt.set(None);
+            item.state.rect_opt.set(None);
+        }
+        for (position, &index) in order.iter().enumerate() {
+            let (row, col) = layout.position(position);
+            let item = &items[index];
+            item.state.pos_opt.set(Some((row, col)));
+            item.state.rect_opt.set(Some(layout.rect(row, col)));
+        }
+        self.placed_items.replace(Some(PlacedItems {
+            order: order.clone(),
+            layout,
+        }));
+        log::trace!(
+            "listing phase=geometry items={} view_us={}",
+            order.len(),
+            started.elapsed().as_micros()
+        );
+    }
+
+    pub(crate) fn viewport_item_indices(&self) -> Vec<usize> {
+        let placed = self.placed_items.borrow();
+        let Some(PlacedItems { order, layout }) = placed.as_ref() else {
+            return Vec::new();
+        };
+        let rows = layout.viewport_rows(
+            self.scroll_opt.map_or(0.0, |offset| offset.y),
+            self.size_opt.get().map_or(0.0, |size| size.height),
+            layout.rows(order.len()),
+        );
+        match *layout {
+            ItemLayout::List { .. } => order[rows].to_vec(),
+            ItemLayout::Grid {
+                columns,
+                desktop_rows: None,
+                ..
+            } => {
+                let first = rows.start * columns;
+                let end = (rows.end * columns).min(order.len());
+                order[first..end].to_vec()
+            }
+            ItemLayout::Grid {
+                desktop_rows: Some(_),
+                ..
+            } => order
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(position, index)| {
+                    rows.contains(&layout.position(position).0).then_some(index)
+                })
+                .collect(),
+        }
+    }
+
+    fn sort_items(&self) -> Option<Vec<(usize, &Item)>> {
         let check_reverse = |ord: Ordering, sort: bool| {
             if sort { ord } else { ord.reverse() }
         };
         let mut items: Vec<_> = self.items_opt.as_ref()?.iter().enumerate().collect();
+        if self.search.is_some() {
+            return Some(items);
+        }
         let (sort_name, sort_direction, folders_first) = self.sort_options();
         match sort_name {
             HeadingOptions::Size => {
@@ -2670,6 +3846,7 @@ impl Tab {
                         ItemMetadata::Path {
                             metadata,
                             children_opt,
+                            ..
                         } => {
                             if metadata.is_dir() {
                                 (true, children_opt.unwrap_or_default() as u64)
@@ -2980,6 +4157,18 @@ impl Tab {
             .into()
     }
 
+    fn list_heading_sort(&self) -> Option<(HeadingOptions, bool)> {
+        match self.search.as_ref().map(|search| search.run.order) {
+            Some(SearchOrder::Relevance) => None,
+            Some(SearchOrder::Name) => Some((HeadingOptions::Name, true)),
+            Some(SearchOrder::Modified) if self.location.is_trash() => {
+                Some((HeadingOptions::TrashedOn, false))
+            }
+            Some(SearchOrder::Modified) => Some((HeadingOptions::Modified, false)),
+            None => Some((self.sort_name, self.sort_direction)),
+        }
+    }
+
     pub fn location_view(&self) -> Element<'_, Message> {
         //TODO: responsiveness is done in a hacky way, potentially move this to a custom widget?
         fn text_width<'a>(
@@ -3050,32 +4239,56 @@ impl Tab {
         row = row.push(widget::space::horizontal().width(Length::Fixed(space_s.into())));
         w += f32::from(space_s);
 
-        //TODO: allow resizing?
-        let name_width = 300.0;
-        let modified_width = 200.0;
-        let size_width = 100.0;
-        let condensed = size.width < (name_width + modified_width + size_width);
-
-        let (sort_name, sort_direction, _) = self.sort_options();
-        let heading_item = |name, width, msg| {
+        let condensed = size.width < LIST_FULL_MIN_WIDTH;
+        let heading_item = |name: String, width, column| -> Element<'_, Message> {
+            let direction = self
+                .list_heading_sort()
+                .and_then(|(sort, ascending)| (sort == column).then_some(ascending));
+            let sortable = self.search.is_none();
             let mut row = widget::row::with_capacity(2)
                 .align_y(Alignment::Center)
                 .spacing(space_xxxs)
-                .width(width);
-            row = row.push(widget::text::heading(name));
-            match (sort_name == msg, sort_direction) {
-                (true, true) => {
-                    row = row.push(widget::icon::from_name("pan-down-symbolic").size(16));
-                }
-                (true, false) => {
-                    row = row.push(widget::icon::from_name("pan-up-symbolic").size(16));
-                }
-                _ => {}
+                .push(
+                    widget::text::heading(name.clone())
+                        .width(Length::Fill)
+                        .align_x(
+                            if matches!(
+                                column,
+                                HeadingOptions::Modified
+                                    | HeadingOptions::TrashedOn
+                                    | HeadingOptions::Size
+                            ) {
+                                text::Alignment::Right
+                            } else {
+                                text::Alignment::Left
+                            },
+                        ),
+                );
+            if let Some(ascending) = direction {
+                row = row.push(
+                    widget::icon::from_name(if ascending {
+                        "pan-up-symbolic"
+                    } else {
+                        "pan-down-symbolic"
+                    })
+                    .size(16),
+                );
             }
-            //TODO: make it possible to resize with the mouse
-            mouse_area::MouseArea::new(row)
-                .on_press(move |_point_opt| Message::ToggleSort(msg))
-                .into()
+            if !sortable {
+                return row.width(width).into();
+            }
+            let heading = widget::button::custom(row)
+                .width(width)
+                .padding([space_xxxs, 0])
+                .class(theme::Button::Text)
+                .on_press(Message::ToggleSort(column));
+            #[cfg(feature = "a11y")]
+            let heading = heading.name(match direction {
+                Some(true) => fl!("sort-column-ascending", column = name),
+                Some(false) => fl!("sort-column-descending", column = name),
+                None => name,
+            });
+            heading.into()
         };
 
         let heading_row = widget::row::with_children([
@@ -3083,17 +4296,21 @@ impl Tab {
             if self.location.is_trash() {
                 heading_item(
                     fl!("trashed-on"),
-                    Length::Fixed(modified_width),
+                    Length::Fixed(LIST_MODIFIED_WIDTH),
                     HeadingOptions::TrashedOn,
                 )
             } else {
                 heading_item(
                     fl!("modified"),
-                    Length::Fixed(modified_width),
+                    Length::Fixed(LIST_MODIFIED_WIDTH),
                     HeadingOptions::Modified,
                 )
             },
-            heading_item(fl!("size"), Length::Fixed(size_width), HeadingOptions::Size),
+            heading_item(
+                fl!("size"),
+                Length::Fixed(LIST_SIZE_WIDTH),
+                HeadingOptions::Size,
+            ),
         ])
         .align_y(Alignment::Center)
         .height(Length::Fixed((space_m + 4).into()))
@@ -3183,7 +4400,7 @@ impl Tab {
                 let mut column = widget::column::with_capacity(4).padding([0, space_s]);
                 column = column.push(row);
                 column = column.push(accent_rule);
-                if self.config.view == View::List && !condensed {
+                if (self.config.view == View::List || self.search.is_some()) && !condensed {
                     column = column.push(heading_row);
                     column = column.push(heading_rule);
                 }
@@ -3209,12 +4426,14 @@ impl Tab {
             | Location::Search(SearchLocation::Path(path), ..) => {
                 let excess_str = "...";
                 let excess_width = text_width_body(excess_str);
-                for (index, ancestor) in path.ancestors().enumerate() {
-                    let (name, found_home) = folder_name(ancestor);
+                for (index, (location, name)) in self.location_ancestors.iter().enumerate() {
+                    let Some(ancestor) = location.path_opt() else {
+                        continue;
+                    };
                     let (name_width, name_text) = if children.is_empty() {
                         (
-                            text_width_heading(&name),
-                            widget::text::heading(name)
+                            text_width_heading(name),
+                            widget::text::heading(name.clone())
                                 .wrapping(text::Wrapping::None)
                                 .ellipsize(text::Ellipsize::End(
                                     text::EllipsizeHeightLimit::Lines(1),
@@ -3229,8 +4448,8 @@ impl Tab {
                         );
                         w += 16.0;
                         (
-                            text_width_body(&name),
-                            widget::text::body(name).wrapping(text::Wrapping::None),
+                            text_width_body(name),
+                            widget::text::body(name.clone()).wrapping(text::Wrapping::None),
                         )
                     };
 
@@ -3251,7 +4470,6 @@ impl Tab {
                         w += name_width;
                     }
 
-                    let location = self.location.with_path(ancestor.to_path_buf());
                     let mouse_area = crate::mouse_area::MouseArea::new(
                         widget::button::custom(row)
                             .padding(space_xxxs)
@@ -3260,7 +4478,9 @@ impl Tab {
                             } else {
                                 theme::Button::Link
                             })
-                            .on_press(if ancestor == path {
+                            .on_press(if self.search.is_some() {
+                                Message::Location(Location::Path(ancestor.to_path_buf()))
+                            } else if ancestor == path {
                                 Message::EditLocation(Some(self.location.clone().into()))
                             } else {
                                 Message::Location(location.clone())
@@ -3283,9 +4503,9 @@ impl Tab {
                     if let Some(window_id) = self.window_id {
                         context_menu = context_menu.window_id(window_id);
                     }
-                    children.push(self.dnd_dest(&location, context_menu));
+                    children.push(self.dnd_dest(location, context_menu));
 
-                    if found_home || overflow {
+                    if overflow {
                         break;
                     }
                 }
@@ -3329,7 +4549,7 @@ impl Tab {
         column = column.push(row);
         column = column.push(accent_rule);
 
-        if self.config.view == View::List && !condensed {
+        if (self.config.view == View::List || self.search.is_some()) && !condensed {
             column = column.push(heading_row);
             column = column.push(heading_rule);
         }
@@ -3338,6 +4558,10 @@ impl Tab {
     }
 
     pub fn empty_view(&self, has_hidden: bool) -> Element<'_, Message> {
+        if self.search.is_some() {
+            return widget::space::vertical().height(Length::Fill).into();
+        }
+
         let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
 
         mouse_area::MouseArea::new(widget::column::with_children([widget::container(
@@ -3347,13 +4571,19 @@ impl Tab {
                         .size(64)
                         .icon()
                         .into(),
-                    widget::text::body(if has_hidden {
-                        fl!("empty-folder-hidden")
-                    } else if matches!(self.location, Location::Search(..)) {
-                        fl!("no-results")
-                    } else {
-                        fl!("empty-folder")
-                    })
+                    widget::text::body(
+                        if self
+                            .folder_filter
+                            .as_ref()
+                            .is_some_and(|filter| filter.matching.is_some())
+                        {
+                            fl!("folder-filter-empty")
+                        } else if has_hidden {
+                            fl!("empty-folder-hidden")
+                        } else {
+                            fl!("empty-folder")
+                        },
+                    )
                     .into(),
                 ]),
                 Mode::Desktop => widget::column::with_capacity(0),
@@ -3380,11 +4610,7 @@ impl Tab {
             ..
         } = theme::spacing();
 
-        let TabConfig {
-            show_hidden,
-            mut icon_sizes,
-            ..
-        } = self.config;
+        let mut icon_sizes = self.config.icon_sizes;
 
         let mut grid_spacing = space_xxs;
         if let Location::Desktop(_path, _output, desktop_config) = &self.location {
@@ -3424,23 +4650,17 @@ impl Tab {
             rows_m1 + 1
         };
 
-        //TODO: move to function
-        let visible_rect = {
-            // Use cached content height to clamp scroll offset after resize
-            let max_scroll_y = self
-                .content_height_opt
-                .get()
-                .map(|ch| (ch - height as f32).max(0.0))
-                .unwrap_or(f32::MAX);
-            let scroll_y = self
-                .scroll_opt
-                .map(|o| o.y.min(max_scroll_y).max(0.0))
-                .unwrap_or(0.0);
-            let point = Point::new(0.0, scroll_y);
-            let size = self.size_opt.get().unwrap_or_else(|| Size::new(0.0, 0.0));
-            Rectangle::new(point, size)
+        let desktop = matches!(self.mode, Mode::Desktop);
+        let layout = ItemLayout::Grid {
+            inset: f32::from(space_xxs),
+            width: item_width as f32,
+            height: item_height as f32,
+            column_spacing: f32::from(column_spacing),
+            row_spacing: f32::from(grid_spacing),
+            columns: cols,
+            desktop_rows: desktop.then_some(rows),
         };
-
+        let scroll_y = self.scroll_opt.map_or(0.0, |offset| offset.y);
         let mut grid = widget::grid()
             .column_spacing(column_spacing)
             .row_spacing(grid_spacing)
@@ -3451,38 +4671,37 @@ impl Tab {
         let mut drag_e_i = 0;
         let mut drag_s_i = 0;
 
-        let mut column = widget::column::with_capacity(2);
-        if let Some(items) = self.column_sort() {
-            let mut count = 0;
-            let mut col = 0;
-            let mut row = 0;
-            let mut page_row = 0;
-            let mut hidden = 0;
-            let mut grid_elements = Vec::new();
-            for &(i, item) in &items {
-                if !show_hidden && item.hidden {
-                    item.state.pos_opt.set(None);
-                    item.state.rect_opt.set(None);
-                    hidden += 1;
-                    continue;
-                }
-                item.state.pos_opt.set(Some((row, col)));
-                let item_rect = Rectangle::new(
-                    Point::new(
-                        (col * (item_width + column_spacing as usize) + space_xxs as usize) as f32,
-                        (row * (item_height + grid_spacing as usize) + space_xxs as usize) as f32,
-                    ),
-                    Size::new(item_width as f32, item_height as f32),
-                );
-                item.state.rect_opt.set(Some(item_rect));
+        let mut column = widget::column::with_capacity(4);
+        if let Some(items) = self.items_opt.as_ref()
+            && let Some(order) = self.visible_indices()
+        {
+            self.place_items(layout, &order, items);
+            if order.is_empty() {
+                let hidden = items
+                    .iter()
+                    .any(|item| item.hidden && !self.config.show_hidden);
+                return (None, self.empty_view(hidden), false);
+            }
 
-                //TODO: error if the row or col is already set?
-                while grid_elements.len() <= row {
-                    grid_elements.push(Vec::new());
-                }
-
-                // Only build elements if visible (for performance)
-                if item_rect.intersects(&visible_rect) {
+            let started = Instant::now();
+            let row_count = layout.rows(order.len());
+            let viewport_rows = layout.viewport_rows(scroll_y, height as f32, row_count);
+            let (rendered, visible_order) = if desktop {
+                // Desktop icons are column-major and use a different page geometry.
+                (0..row_count, &order[..])
+            } else {
+                let first = viewport_rows.start * cols;
+                let end = (viewport_rows.end * cols).min(order.len());
+                (viewport_rows.clone(), &order[first..end])
+            };
+            let mut grid_elements: Vec<Vec<Element<_>>> = (0..rendered.len())
+                .map(|_| Vec::with_capacity(cols))
+                .collect();
+            for &i in visible_order {
+                let item = &items[i];
+                let (row, col) = item.state.pos_opt.get().expect("grid item placed");
+                let row_elements = &mut grid_elements[row - rendered.start];
+                if viewport_rows.contains(&row) {
                     //TODO: one focus group per grid item (needs custom widget)
                     let buttons: Vec<Element<Message>> = vec![
                         widget::button::custom(
@@ -3553,36 +4772,13 @@ impl Tab {
                         .on_middle_press(move |_| Message::MiddleClick(i))
                         .on_enter(move || Message::HighlightActivate(i))
                         .on_exit(move || Message::HighlightDeactivate(i));
-                    grid_elements[row].push(Element::from(mouse_area));
-                } else {
-                    // Add a spacer if the row is empty, so scroll works
-                    if grid_elements[row].is_empty() {
-                        grid_elements[row].push(Element::from(
-                            widget::column::with_capacity(0)
-                                .width(Length::Fill)
-                                .height(Length::Fixed(item_height as f32)),
-                        ));
-                    }
-                }
-
-                count += 1;
-                if matches!(self.mode, Mode::Desktop) {
-                    row += 1;
-                    if row >= page_row + rows {
-                        row = 0;
-                        col += 1;
-                    }
-                    if col >= cols {
-                        col = 0;
-                        page_row += rows;
-                        row = page_row;
-                    }
-                } else {
-                    col += 1;
-                    if col >= cols {
-                        col = 0;
-                        row += 1;
-                    }
+                    row_elements.push(Element::from(mouse_area));
+                } else if row_elements.is_empty() {
+                    row_elements.push(Element::from(
+                        widget::column::with_capacity(0)
+                            .width(Length::Fill)
+                            .height(Length::Fixed(item_height as f32)),
+                    ));
                 }
             }
 
@@ -3593,42 +4789,34 @@ impl Tab {
                 grid = grid.insert_row();
             }
 
-            if count == 0 {
-                return (None, self.empty_view(hidden > 0), false);
+            let row_pitch = layout.row_pitch();
+            if rendered.start > 0 {
+                column = column.push(space::vertical().height(rendered.start as f32 * row_pitch));
             }
-
             column = column.push(grid);
-
-            //TODO: HACK If we don't reach the bottom of the view, go ahead and add a spacer to do that
-            {
-                let mut max_bottom = 0;
-                for (_, item) in items {
-                    if let Some(rect) = item.state.rect_opt.get() {
-                        let bottom = (rect.y + rect.height).ceil() as usize;
-                        if bottom > max_bottom {
-                            max_bottom = bottom;
-                        }
-                    }
-                }
-
-                // Cache content height for scroll clamping on next frame
-                self.content_height_opt.set(Some(max_bottom as f32));
-
-                let top_deduct = 7 * (space_xxs as usize);
-
-                self.item_view_size_opt
-                    .set(self.size_opt.get().map(|s| Size {
-                        width: s.width,
-                        height: s.height - top_deduct as f32,
-                    }));
-
-                let spacer_height = height.saturating_sub(max_bottom + top_deduct);
-                if spacer_height > 0 {
-                    column = column.push(widget::container(
-                        space::vertical().height(Length::Fixed(spacer_height as f32)),
-                    ));
-                }
+            if rendered.end < row_count {
+                column = column
+                    .push(space::vertical().height((row_count - rendered.end) as f32 * row_pitch));
             }
+
+            let content_height = layout.content_height(row_count);
+            self.content_height_opt.set(Some(content_height));
+            let top_deduct = f32::from(7 * space_xxs);
+            self.item_view_size_opt
+                .set(self.size_opt.get().map(|s| Size {
+                    width: s.width,
+                    height: (s.height - top_deduct).max(0.0),
+                }));
+            let spacer_height = height as f32 - content_height - top_deduct;
+            if spacer_height > 0.0 {
+                column = column.push(space::vertical().height(spacer_height));
+            }
+            log::trace!(
+                "listing phase=grid-widgets visible={} total={} view_us={}",
+                visible_order.len(),
+                order.len(),
+                started.elapsed().as_micros()
+            );
         }
 
         let drag_list = (!dnd_items.is_empty()).then(|| {
@@ -3707,6 +4895,44 @@ impl Tab {
         (drag_list, mouse_area.into(), true)
     }
 
+    fn search_result_path(item: &Item) -> Option<&Path> {
+        match &item.metadata {
+            ItemMetadata::Trash { entry, .. } => Some(&entry.original_path),
+            _ => item.path_opt().map(PathBuf::as_path),
+        }
+    }
+
+    pub(crate) fn search_result_parent(item: &Item) -> Option<String> {
+        Self::search_result_path(item)?
+            .parent()
+            .map(|parent| parent.display().to_string())
+    }
+
+    fn search_parent_caption(&self, item: &Item) -> Option<String> {
+        let parent = Self::search_result_path(item)?.parent()?;
+        if let Location::Search(SearchLocation::Path(root), ..) = &self.location
+            && let Ok(relative) = parent.strip_prefix(root)
+        {
+            if !relative.as_os_str().is_empty() {
+                return Some(relative.display().to_string());
+            }
+            // The scope already names the root. Label its row when a
+            // same-named result in a descendant needs disambiguation.
+            return self
+                .items_opt
+                .as_ref()
+                .is_some_and(|items| {
+                    items.iter().any(|other| {
+                        other.name == item.name
+                            && Self::search_result_path(other).and_then(Path::parent)
+                                != Some(parent)
+                    })
+                })
+                .then(|| fl!("search-parent-root"));
+        }
+        Some(parent.display().to_string())
+    }
+
     pub fn list_view(
         &self,
     ) -> (
@@ -3715,78 +4941,75 @@ impl Tab {
         bool,
     ) {
         let cosmic_theme::Spacing {
-            space_s, space_xxs, ..
+            space_s,
+            space_xxs,
+            space_xxxs,
+            ..
         } = theme::spacing();
 
-        let TabConfig {
-            show_hidden,
-            icon_sizes,
-            ..
-        } = self.config;
+        let icon_sizes = self.config.icon_sizes;
 
         let size = self.size_opt.get().unwrap_or_else(|| Size::new(0.0, 0.0));
-        //TODO: allow resizing?
-        let name_width = 300.0;
-        let modified_width = 200.0;
-        let size_width = 100.0;
-        let condensed = size.width < (name_width + modified_width + size_width);
+        let condensed = size.width < LIST_FULL_MIN_WIDTH;
         let is_search = matches!(self.location, Location::Search(..));
         let icon_size = if condensed || is_search {
             icon_sizes.list_condensed()
         } else {
             icon_sizes.list()
         };
-        let row_height = icon_size + 2 * space_xxs;
+        let row_padding = match self.config.list_density {
+            ListDensity::Comfortable => space_xxs,
+            ListDensity::Compact => space_xxxs,
+        };
+        // Body and caption presets reserve 21 and 17 logical pixels. Keep
+        // both lines readable even with a small configured icon size.
+        let minimum_text_height = if condensed || is_search { 38 } else { 21 };
+        let row_height = icon_size.max(minimum_text_height) + 2 * row_padding;
 
         let mut column = widget::column::with_capacity(3);
         let mut y: f32 = 0.0;
 
         let rule_padding = theme::active().cosmic().corner_radii.radius_xs[0] as u16;
 
-        //TODO: move to function
-        let visible_rect = {
-            // Use cached content height to clamp scroll offset after resize
-            let max_scroll_y = self
-                .content_height_opt
-                .get()
-                .map(|ch| (ch - size.height).max(0.0))
-                .unwrap_or(f32::MAX);
-            let scroll_y = self
-                .scroll_opt
-                .map(|o| o.y.min(max_scroll_y).max(0.0))
-                .unwrap_or(0.0);
-            let point = Point::new(0.0, scroll_y);
-            let size = self.size_opt.get().unwrap_or_else(|| Size::new(0.0, 0.0));
-            Rectangle::new(point, size)
-        };
-
         let mut drag_items = Vec::new();
-        if let Some(items) = self.column_sort() {
-            let mut count = 0;
-            let mut hidden = 0;
-            for (i, item) in items {
-                if item.hidden && !show_hidden {
-                    item.state.pos_opt.set(None);
-                    item.state.rect_opt.set(None);
-                    hidden += 1;
-                    continue;
-                }
-
+        if let Some(items) = self.items_opt.as_ref()
+            && let Some(order) = self.visible_indices()
+        {
+            let layout = ItemLayout::List {
+                inset: f32::from(space_s),
+                width: (size.width - f32::from(2 * space_s)).max(0.0),
+                height: f32::from(row_height),
+            };
+            self.place_items(layout, &order, items);
+            if order.is_empty() {
+                let hidden = items
+                    .iter()
+                    .any(|item| item.hidden && !self.config.show_hidden);
+                return (None, self.empty_view(hidden), false);
+            }
+            let started = Instant::now();
+            let rows = order.len();
+            y = layout.content_height(rows);
+            self.content_height_opt.set(Some(y));
+            let rendered = layout.viewport_rows(
+                self.scroll_opt.map_or(0.0, |offset| offset.y),
+                size.height,
+                rows,
+            );
+            let row_pitch = layout.row_pitch();
+            if rendered.start > 0 {
+                column =
+                    column.push(space::vertical().height(rendered.start as f32 * row_pitch - 1.0));
+            }
+            for count in rendered.clone() {
+                let i = order[count];
+                let item = &items[i];
                 if count > 0 {
                     column = column
                         .push(widget::container(rule::horizontal(1)).padding([0, rule_padding]));
-                    y += 1.0;
                 }
 
-                item.state.pos_opt.set(Some((count, 0)));
-                let item_rect = Rectangle::new(
-                    Point::new(f32::from(space_s), y),
-                    Size::new(size.width - f32::from(2 * space_s), f32::from(row_height)),
-                );
-                item.state.rect_opt.set(Some(item_rect));
-
-                // Only build elements if visible (for performance)
-                let button_row = if item_rect.intersects(&visible_rect) {
+                let button_row = {
                     let modified_text = match &item.metadata {
                         ItemMetadata::Path { metadata, .. } => match metadata.modified() {
                             Ok(time) => self.format_time(time).to_string(),
@@ -3808,6 +5031,7 @@ impl Tab {
                         ItemMetadata::Path {
                             metadata,
                             children_opt,
+                            ..
                         } => {
                             if metadata.is_dir() {
                                 //TODO: translate
@@ -3825,6 +5049,7 @@ impl Tab {
                             }
                         }
                         ItemMetadata::Trash { size, .. } => match size {
+                            TrashItemSize::Entries(_) if is_search => String::new(),
                             TrashItemSize::Entries(entries) => {
                                 //TODO: translate
                                 if *entries == 1 {
@@ -3865,106 +5090,142 @@ impl Tab {
                         }
                     };
 
-                    let row = if condensed {
-                        widget::row::with_children([
-                            widget::icon::icon(item.icon_handle_list_condensed.clone())
-                                .content_fit(ContentFit::Contain)
-                                .size(icon_size)
-                                .into(),
-                            widget::column::with_children([
-                                Item::list_display_name(item.display_name.clone()).into(),
-                                //TODO: translate?
-                                widget::text::caption(format!("{modified_text} - {size_text}"))
-                                    .into(),
-                            ])
-                            .into(),
-                        ])
-                        .height(Length::Fixed(f32::from(row_height)))
-                        .align_y(Alignment::Center)
-                        .spacing(space_xxs)
-                    } else if is_search {
-                        widget::row::with_children([
-                            widget::icon::icon(item.icon_handle_list_condensed.clone())
-                                .content_fit(ContentFit::Contain)
-                                .size(icon_size)
-                                .into(),
-                            widget::column::with_children([
-                                Item::list_display_name(item.display_name.clone())
-                                    .ellipsize(text::Ellipsize::Middle(
-                                        text::EllipsizeHeightLimit::Lines(1),
-                                    ))
-                                    .into(),
-                                widget::text::caption(match item.path_opt() {
-                                    Some(path) => path.display().to_string(),
-                                    None => String::new(),
-                                })
-                                .ellipsize(text::Ellipsize::Middle(
-                                    text::EllipsizeHeightLimit::Lines(1),
-                                ))
-                                .into(),
-                            ])
-                            .width(Length::Fill)
-                            .into(),
-                            widget::text::body(modified_text.clone())
-                                .width(Length::Fixed(modified_width))
-                                .into(),
-                            widget::text::body(size_text.clone())
-                                .width(Length::Fixed(size_width))
-                                .into(),
-                        ])
-                        .height(Length::Fixed(f32::from(row_height)))
-                        .align_y(Alignment::Center)
-                        .spacing(space_xxs)
+                    let full_parent = is_search
+                        .then(|| Self::search_result_parent(item))
+                        .flatten();
+                    let caption = if is_search {
+                        self.search_parent_caption(item)
+                    } else if condensed {
+                        match (modified_text.is_empty(), size_text.is_empty()) {
+                            (true, true) => None,
+                            (true, false) => Some(size_text.clone()),
+                            (false, true) => Some(modified_text.clone()),
+                            (false, false) => Some(format!("{modified_text} · {size_text}")),
+                        }
                     } else {
-                        widget::row::with_children([
-                            widget::icon::icon(item.icon_handle_list.clone())
-                                .content_fit(ContentFit::Contain)
-                                .size(icon_size)
-                                .into(),
-                            Item::list_display_name(item.display_name.clone())
-                                .width(Length::Fill)
-                                .into(),
-                            widget::text::body(modified_text.clone())
-                                .width(Length::Fixed(modified_width))
-                                .into(),
-                            widget::text::body(size_text.clone())
-                                .width(Length::Fixed(size_width))
-                                .into(),
-                        ])
-                        .height(Length::Fixed(f32::from(row_height)))
-                        .align_y(Alignment::Center)
-                        .spacing(space_xxs)
+                        None
+                    };
+                    let make_row = || {
+                        let mut filename = widget::column::with_capacity(2)
+                            .width(Length::Fill)
+                            .push(Item::list_display_name(item.display_name.clone()));
+                        if let Some(caption) = &caption {
+                            filename =
+                                filename.push(widget::text::caption(caption.clone()).ellipsize(
+                                    text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)),
+                                ));
+                        }
+                        let icon = if condensed || is_search {
+                            &item.icon_handle_list_condensed
+                        } else {
+                            &item.icon_handle_list
+                        };
+                        let mut row = widget::row::with_capacity(4)
+                            .push(
+                                widget::icon::icon(icon.clone())
+                                    .content_fit(ContentFit::Contain)
+                                    .size(icon_size),
+                            )
+                            .push(filename)
+                            .height(Length::Fixed(f32::from(row_height)))
+                            .align_y(Alignment::Center)
+                            .spacing(space_xxs);
+                        if !condensed {
+                            row = row
+                                .push(
+                                    widget::text::body(modified_text.clone())
+                                        .width(Length::Fixed(LIST_MODIFIED_WIDTH))
+                                        .align_x(text::Alignment::Right)
+                                        .ellipsize(text::Ellipsize::End(
+                                            text::EllipsizeHeightLimit::Lines(1),
+                                        )),
+                                )
+                                .push(
+                                    widget::text::body(size_text.clone())
+                                        .width(Length::Fixed(LIST_SIZE_WIDTH))
+                                        .align_x(text::Alignment::Right)
+                                        .ellipsize(text::Ellipsize::End(
+                                            text::EllipsizeHeightLimit::Lines(1),
+                                        )),
+                                );
+                        }
+                        row
                     };
 
-                    let button =
-                        |row| {
-                            let mouse_area = crate::mouse_area::MouseArea::new(
-                                widget::button::custom(row)
-                                    .width(Length::Fill)
-                                    .id(item.state.button_id.clone())
-                                    .padding([0, space_xxs])
-                                    .class(button_style(
-                                        item.state.selected,
-                                        item.state.highlighted,
-                                        item.state.cut,
-                                        true,
-                                        true,
-                                        false,
-                                    )),
-                            )
-                            .on_press(move |_| Message::Click(Some(i)))
-                            .on_double_click(move |_| Message::DoubleClick(Some(i)))
-                            .on_release(move |_| Message::ClickRelease(Some(i)))
-                            .on_middle_press(move |_| Message::MiddleClick(i))
-                            .on_enter(move || Message::HighlightActivate(i))
-                            .on_exit(move || Message::HighlightDeactivate(i));
-
-                            mouse_area.on_right_press_no_capture().on_right_press(
-                                move |point_opt| Message::RightClick(point_opt, Some(i)),
-                            )
+                    let key = self.search.as_ref().and_then(|search| {
+                        search.rows.get(i).map(|rank| {
+                            Arc::new(SearchRowKey {
+                                generation: search.run.generation,
+                                path: rank.path().to_path_buf(),
+                            })
+                        })
+                    });
+                    let button = |row: Element<'static, Message>| {
+                        let button = widget::button::custom(row)
+                            .width(Length::Fill)
+                            .id(item.state.button_id.clone())
+                            .padding([0, space_xxs])
+                            .class(button_style(
+                                item.state.selected,
+                                item.state.highlighted,
+                                item.state.cut,
+                                true,
+                                true,
+                                false,
+                            ));
+                        #[cfg(feature = "a11y")]
+                        let button = {
+                            let name = item.name.clone();
+                            let label = if let Some(parent) = &full_parent {
+                                fl!(
+                                    "search-result-accessible-label",
+                                    name = name,
+                                    folder = parent.as_str()
+                                )
+                            } else {
+                                name
+                            };
+                            button.name(label)
                         };
+                        let press = SearchRowInteraction::Click.target(key.as_ref(), i);
+                        let double_click =
+                            SearchRowInteraction::DoubleClick.target(key.as_ref(), i);
+                        let release = SearchRowInteraction::Release.target(key.as_ref(), i);
+                        let middle = SearchRowInteraction::MiddleClick.target(key.as_ref(), i);
+                        let enter = SearchRowInteraction::Highlight.target(key.as_ref(), i);
+                        let exit = SearchRowInteraction::Unhighlight.target(key.as_ref(), i);
+                        let right_key = key.clone();
+                        let mouse_area = crate::mouse_area::MouseArea::new(button);
+                        #[cfg(feature = "a11y")]
+                        let mouse_area = mouse_area
+                            .a11y_selection(item.state.button_id.clone(), item.state.selected);
+                        mouse_area
+                            .on_press(move |_| press.clone())
+                            .on_double_click(move |_| double_click.clone())
+                            .on_release(move |_| release.clone())
+                            .on_middle_press(move |_| middle.clone())
+                            .on_enter(move || enter.clone())
+                            .on_exit(move || exit.clone())
+                            .on_right_press_no_capture()
+                            .on_right_press(move |point| {
+                                SearchRowInteraction::RightClick(point)
+                                    .target(right_key.as_ref(), i)
+                            })
+                    };
 
-                    let button_row = button(row.into());
+                    let mut hint = widget::column::with_capacity(2)
+                        .push(widget::text::body(item.name.clone()));
+                    if let Some(parent) = &full_parent {
+                        hint = hint.push(widget::text::caption(parent.clone()));
+                    }
+                    let button_row = button(
+                        widget::tooltip(
+                            make_row(),
+                            widget::container(hint).max_width(480.0),
+                            widget::tooltip::Position::Bottom,
+                        )
+                        .into(),
+                    );
                     let button_row: Element<_> = if item.metadata.is_dir()
                         && let Some(location) = item.location_opt.as_ref()
                     {
@@ -3973,111 +5234,33 @@ impl Tab {
                         button_row.into()
                     };
 
-                    if item.state.selected || !drag_items.is_empty() {
-                        let dnd_row = if !item.state.selected {
-                            Element::from(
-                                space::vertical().height(Length::Fixed(f32::from(row_height))),
-                            )
-                        } else if condensed {
-                            widget::row::with_children([
-                                widget::icon::icon(item.icon_handle_list_condensed.clone())
-                                    .content_fit(ContentFit::Contain)
-                                    .size(icon_size)
-                                    .into(),
-                                widget::column::with_children([
-                                    Item::list_display_name(item.display_name.clone()).into(),
-                                    //TODO: translate?
-                                    widget::text::body(format!("{modified_text} - {size_text}"))
-                                        .into(),
-                                ])
+                    if item.state.selected {
+                        drag_items.push(
+                            widget::container(button(make_row().into()))
+                                .width(Length::Shrink)
                                 .into(),
-                            ])
-                            .align_y(Alignment::Center)
-                            .spacing(space_xxs)
-                            .into()
-                        } else if is_search {
-                            widget::row::with_children([
-                                widget::icon::icon(item.icon_handle_list_condensed.clone())
-                                    .content_fit(ContentFit::Contain)
-                                    .size(icon_size)
-                                    .into(),
-                                widget::column::with_children([
-                                    Item::list_display_name(item.display_name.clone())
-                                        .ellipsize(text::Ellipsize::Middle(
-                                            text::EllipsizeHeightLimit::Lines(1),
-                                        ))
-                                        .into(),
-                                    widget::text::caption(match item.path_opt() {
-                                        Some(path) => path.display().to_string(),
-                                        None => String::new(),
-                                    })
-                                    .ellipsize(text::Ellipsize::Middle(
-                                        text::EllipsizeHeightLimit::Lines(1),
-                                    ))
-                                    .into(),
-                                ])
-                                .width(Length::Fill)
+                        );
+                    } else if !drag_items.is_empty() {
+                        drag_items.push(
+                            space::vertical()
+                                .height(Length::Fixed(f32::from(row_height)))
                                 .into(),
-                                widget::text::body(modified_text.clone())
-                                    .width(Length::Fixed(modified_width))
-                                    .into(),
-                                widget::text::body(size_text.clone())
-                                    .width(Length::Fixed(size_width))
-                                    .into(),
-                            ])
-                            .align_y(Alignment::Center)
-                            .spacing(space_xxs)
-                            .into()
-                        } else {
-                            widget::row::with_children([
-                                widget::icon::icon(item.icon_handle_list.clone())
-                                    .content_fit(ContentFit::Contain)
-                                    .size(icon_size)
-                                    .into(),
-                                Item::list_display_name(item.display_name.clone())
-                                    .width(Length::Fill)
-                                    .into(),
-                                widget::text(modified_text)
-                                    .width(Length::Fixed(modified_width))
-                                    .into(),
-                                widget::text::body(size_text)
-                                    .width(Length::Fixed(size_width))
-                                    .into(),
-                            ])
-                            .align_y(Alignment::Center)
-                            .spacing(space_xxs)
-                            .into()
-                        };
-                        if item.state.selected {
-                            drag_items.push(
-                                widget::container(button(dnd_row))
-                                    .width(Length::Shrink)
-                                    .into(),
-                            );
-                        } else {
-                            drag_items.push(dnd_row);
-                        }
+                        );
                     }
 
                     button_row
-                } else {
-                    widget::column::with_capacity(0)
-                        .width(Length::Fill)
-                        .height(Length::Fixed(f32::from(row_height)))
-                        .into()
                 };
-
-                count += 1;
-                y += f32::from(row_height);
                 column = column.push(button_row);
             }
-
-            if count == 0 {
-                return (None, self.empty_view(hidden > 0), false);
+            if rendered.end < rows {
+                column =
+                    column.push(space::vertical().height((rows - rendered.end) as f32 * row_pitch));
             }
-
-            // Cache content height for scroll clamping on next frame
-            self.content_height_opt.set(Some(y));
+            log::trace!(
+                "listing phase=list-widgets visible={} total={rows} view_us={}",
+                rendered.len(),
+                started.elapsed().as_micros()
+            );
         }
         //TODO: HACK If we don't reach the bottom of the view, go ahead and add a spacer to do that
         {
@@ -4098,7 +5281,7 @@ impl Tab {
             .then(|| Element::from(widget::column::with_children(drag_items)));
 
         let mouse_area = mouse_area::MouseArea::new(column.padding([0, space_s]))
-            .with_id(Id::new("list-view"))
+            .with_id(Id::new(format!("tab-{}-list-view", self.widget_namespace)))
             .on_press(|_| Message::Click(None))
             .on_auto_scroll(Message::AutoScroll)
             .on_drag(move |rect_opt| self.on_drag(rect_opt))
@@ -4132,7 +5315,12 @@ impl Tab {
         } else {
             Some(self.location_view())
         };
-        let (drag_list, mut item_view, can_scroll) = match self.config.view {
+        let view = if self.search.is_some() {
+            View::List
+        } else {
+            self.config.view
+        };
+        let (drag_list, mut item_view, can_scroll) = match view {
             View::Grid => self.grid_view(),
             View::List => self.list_view(),
         };
@@ -4153,10 +5341,11 @@ impl Tab {
                     .collect::<Box<[PathBuf]>>()
             })
             .unwrap_or_default();
-        let item_view =
-            DndSource::<Message, ClipboardCopy>::with_id(item_view, Id::new("tab-view"));
+        let item_view = DndSource::<Message, ClipboardCopy>::with_id(
+            item_view,
+            Id::new(format!("tab-{}-drag-source", self.widget_namespace)),
+        );
 
-        let view = self.config.view;
         let item_view = match drag_list {
             Some(drag_list) if self.selected_clicked => {
                 let drag_list = RcElementWrapper::new(drag_list);
@@ -4203,7 +5392,7 @@ impl Tab {
                     .on_scroll(Message::Scroll)
                     .width(Length::Fill)
                     .height(Length::Fill),
-                widget::Id::new(format!("{}-scrollable", self.scrollable_id)),
+                widget::Id::new(format!("tab-{}-scrollable", self.widget_namespace)),
             )
             .into()
         } else {
@@ -4595,7 +5784,7 @@ impl Tab {
         clipboard_paste_available: bool,
         context_actions: &'a [ContextActionPreset],
     ) -> Element<'a, Message> {
-        widget::responsive(move |size| {
+        let view = move |size| {
             widget::id_container(
                 self.view_responsive(
                     key_binds,
@@ -4606,17 +5795,33 @@ impl Tab {
                 ),
                 Id::new(format!(
                     "tab-{}-{}",
-                    self.scrollable_id, self.location_title
+                    self.widget_namespace, self.location_title
                 )),
             )
             .into()
-        })
-        .into()
+        };
+
+        #[cfg(feature = "a11y")]
+        return crate::accessible_responsive::responsive(view);
+        #[cfg(not(feature = "a11y"))]
+        widget::responsive(view).into()
     }
 
     pub fn subscription(&self, preview: bool) -> Subscription<Message> {
-        //TODO: how many thumbnail loads should be in flight at once?
-        let jobs = self.thumb_config.jobs.get() as usize;
+        self.subscription_for_view(preview, true)
+    }
+
+    pub(crate) fn subscription_for_view(
+        &self,
+        preview: bool,
+        visible: bool,
+    ) -> Subscription<Message> {
+        let jobs = usize::from(self.thumb_config.jobs.get()).min(*PREVIEW_WORKERS);
+        let visible_items = if visible {
+            self.viewport_item_indices()
+        } else {
+            Vec::new()
+        };
         let mut subscriptions = Vec::with_capacity(jobs + 3);
 
         if let Some(items) = &self.items_opt {
@@ -4630,76 +5835,65 @@ impl Tab {
                 Rectangle::new(point, size)
             };
 
-            // Count the children of visible directories in the background. Doing it while
-            // scanning costs one directory listing per entry, which stalls remote filesystems.
-            #[cfg(feature = "gvfs")]
-            for item in items {
-                let ItemMetadata::GvfsPath {
-                    children_opt: None,
-                    is_dir: true,
-                    ..
-                } = &item.metadata
-                else {
-                    continue;
-                };
-
-                // Skip items that are not visible, or have no determined rect
-                match item.state.rect_opt.get() {
-                    Some(rect) if rect.intersects(&visible_rect) => {}
-                    _ => continue,
-                }
-
-                let Some(path) = item.path_opt().cloned() else {
-                    continue;
-                };
-
-                struct ChildrenWrapper(PathBuf);
-                impl Hash for ChildrenWrapper {
-                    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                        self.0.hash(state);
+            if self.search.is_none() {
+                let mut scheduled = 0;
+                for item in visible_items.iter().filter_map(|&index| items.get(index)) {
+                    if !needs_child_count(item)
+                        || !item
+                            .state
+                            .rect_opt
+                            .get()
+                            .is_some_and(|rect| rect.intersects(&visible_rect))
+                    {
+                        continue;
+                    }
+                    let Some(path) = item.path_opt().cloned() else {
+                        continue;
+                    };
+                    let id = item.state.button_id.clone();
+                    subscriptions.push(Subscription::run_with(
+                        ("child-count", path, id),
+                        |(_, path, id)| {
+                            let path = path.clone();
+                            let id = id.clone();
+                            stream::channel(
+                                1,
+                                move |mut output: futures::channel::mpsc::Sender<_>| async move {
+                                    let location = Location::Path(path.clone());
+                                    let worker_path = path.clone();
+                                    let mut requests = StorageRequests::default();
+                                    let children = requests
+                                        .start()
+                                        .run_background(&location, "child-count", move || {
+                                            count_directory_children(
+                                                &worker_path,
+                                                MAX_DIRECTORY_CHILDREN,
+                                            )
+                                            .ok()
+                                            .flatten()
+                                        })
+                                        .await
+                                        .flatten();
+                                    let _ = output
+                                        .send(Message::DirectoryChildren(id, path, children))
+                                        .await;
+                                    std::future::pending().await
+                                },
+                            )
+                        },
+                    ));
+                    scheduled += 1;
+                    if scheduled >= VISIBLE_CHILD_COUNT_JOBS {
+                        break;
                     }
                 }
-
-                subscriptions.push(Subscription::run_with(
-                    ChildrenWrapper(path),
-                    |ChildrenWrapper(path)| {
-                        let path = path.clone();
-                        stream::channel(
-                            1,
-                            move |mut output: futures::channel::mpsc::Sender<_>| async move {
-                                let message = {
-                                    let path = path.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        let children = match fs::read_dir(&path) {
-                                            Ok(entries) => entries.count(),
-                                            Err(err) => {
-                                                log::warn!(
-                                                    "failed to read directory {}: {}",
-                                                    path.display(),
-                                                    err
-                                                );
-                                                0
-                                            }
-                                        };
-                                        Message::DirectoryChildren(path, children)
-                                    })
-                                    .await
-                                    .unwrap()
-                                };
-
-                                if let Err(err) = output.send(message).await {
-                                    log::warn!("failed to send directory children: {err}");
-                                }
-
-                                std::future::pending().await
-                            },
-                        )
-                    },
-                ));
             }
-
-            for item in items {
-                if item.thumbnail_opt.is_some() {
+            let mut scheduled = 0;
+            for item in visible_items
+                .into_iter()
+                .filter_map(|index| items.get(index))
+            {
+                if !item.state.allow_automatic_preview || item.thumbnail_opt.is_some() {
                     // Skip items that already have a mime type and thumbnail
                     continue;
                 }
@@ -4722,69 +5916,87 @@ impl Tab {
                 };
 
                 let metadata = item.metadata.clone();
-                let can_thumbnail = match metadata {
-                    ItemMetadata::Path { .. } => true,
-                    ItemMetadata::Trash {
-                        size: TrashItemSize::Bytes(_),
-                        ..
-                    } => true,
-                    #[cfg(feature = "gvfs")]
-                    ItemMetadata::GvfsPath { .. } => true,
-                    _ => false,
-                };
+                let can_thumbnail = !metadata.is_dir()
+                    && match metadata {
+                        ItemMetadata::Path { .. } => true,
+                        ItemMetadata::Trash {
+                            size: TrashItemSize::Bytes(_),
+                            ..
+                        } => true,
+                        #[cfg(feature = "gvfs")]
+                        ItemMetadata::GvfsPath { .. } => true,
+                        _ => false,
+                    };
                 if can_thumbnail {
                     let mime = item.mime.clone();
-                    let max_jobs = jobs;
+                    let id = item.state.button_id.clone();
+                    let source = match &metadata {
+                        ItemMetadata::Path { metadata, .. } => {
+                            Some(PreviewRevision::from_metadata(metadata))
+                        }
+                        _ => None,
+                    };
                     let max_mb = u64::from(self.thumb_config.max_mem_mb.get());
                     let max_size = u64::from(self.thumb_config.max_size_mb.get());
 
                     // Determine effective memory budget based on image size
-                    let (effective_max_mb, effective_jobs) = if mime.type_() == mime::IMAGE {
-                        match item.image_dimensions {
-                            Some((width, height)) => {
-                                let (_use_dedicated, eff_mb, eff_jobs) =
-                                    should_use_dedicated_worker(width, height, max_mb, max_jobs);
-                                (eff_mb, eff_jobs)
+                    let (dedicated, effective_max_mb, effective_jobs) =
+                        match (mime.type_(), item.image_dimensions) {
+                            (mime::IMAGE, Some((width, height))) => {
+                                should_use_dedicated_worker(width, height, max_mb, *PREVIEW_WORKERS)
                             }
-                            None => (max_mb, max_jobs),
-                        }
+                            _ => (false, max_mb, *PREVIEW_WORKERS),
+                        };
+                    let permits = if dedicated {
+                        *PREVIEW_WORKERS as u32
                     } else {
-                        (max_mb, max_jobs)
+                        1
                     };
 
                     #[derive(Clone)]
                     struct Wrapper {
                         path: PathBuf,
+                        id: widget::Id,
+                        source: Option<PreviewRevision>,
                         metadata: ItemMetadata,
                         mime: mime::Mime,
                         effective_max_mb: u64,
                         effective_jobs: usize,
                         max_size: u64,
+                        permits: u32,
                     }
 
                     impl Hash for Wrapper {
                         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
                             self.path.hash(state);
+                            self.id.hash(state);
+                            self.source.hash(state);
                         }
                     }
 
                     subscriptions.push(Subscription::run_with(
                         Wrapper {
                             path: path.clone(),
+                            id,
+                            source,
                             metadata,
                             mime,
                             effective_max_mb,
                             effective_jobs,
                             max_size,
+                            permits,
                         },
                         |wrapper| {
                             let Wrapper {
                                 path,
+                                id,
+                                source,
                                 metadata,
                                 mime,
                                 effective_max_mb,
                                 effective_jobs,
                                 max_size,
+                                permits,
                             } = wrapper.clone();
                             stream::channel(
                                 1,
@@ -4796,11 +6008,24 @@ impl Tab {
                                     let message = {
                                         let path = path.clone();
 
-                                        // Acquire semaphore permit
-                                        let _permit = THUMB_SEMAPHORE.acquire().await.unwrap();
+                                        let permit =
+                                            THUMB_SEMAPHORE.acquire_many(permits).await.unwrap();
 
                                         tokio::task::spawn_blocking(move || {
+                                            // The subscription can disappear while decoding.
+                                            let _permit = permit;
                                             let start = Instant::now();
+                                            let Ok(initial) = PreviewRevision::read(&path) else {
+                                                return Some(Message::Thumbnail(
+                                                    id,
+                                                    path,
+                                                    source,
+                                                    ItemThumbnail::NotImage,
+                                                ));
+                                            };
+                                            if source.is_some_and(|expected| expected != initial) {
+                                                return None;
+                                            }
                                             let thumbnail = ItemThumbnail::new(
                                                 &path,
                                                 metadata,
@@ -4810,26 +6035,23 @@ impl Tab {
                                                 effective_jobs,
                                                 max_size,
                                             );
-                                            log::debug!(
-                                                "thumbnailed {} in {:?}",
-                                                path.display(),
-                                                start.elapsed()
+                                            log::trace!(
+                                                "preview phase=thumbnail worker_us={}",
+                                                start.elapsed().as_micros()
                                             );
-                                            Message::Thumbnail(path, thumbnail)
+                                            PreviewRevision::read(&path)
+                                                .is_ok_and(|current| current == initial)
+                                                .then_some(Message::Thumbnail(
+                                                    id, path, source, thumbnail,
+                                                ))
                                         })
                                         .await
-                                        .unwrap()
+                                        .ok()
+                                        .flatten()
                                     };
 
-                                    match output.send(message).await {
-                                        Ok(()) => {}
-                                        Err(err) => {
-                                            log::warn!(
-                                                "failed to send thumbnail for {}: {}",
-                                                path.display(),
-                                                err
-                                            );
-                                        }
+                                    if let Some(message) = message {
+                                        let _ = output.send(message).await;
                                     }
 
                                     std::future::pending().await
@@ -4837,9 +6059,10 @@ impl Tab {
                             )
                         },
                     ));
+                    scheduled += 1;
                 }
 
-                if subscriptions.len() >= jobs {
+                if scheduled >= jobs {
                     break;
                 }
             }
@@ -4847,8 +6070,13 @@ impl Tab {
             if preview {
                 // Load directory size for selected items
 
-                let mut selected_items: Vec<&Item> =
-                    items.iter().filter(|item| item.state.selected).collect();
+                let mut selected_items: Vec<&Item> = items
+                    .iter()
+                    .filter(|item| {
+                        item.state.selected && matches!(item.dir_size, DirSize::Calculating(_))
+                    })
+                    .take(1)
+                    .collect();
 
                 if selected_items.is_empty()
                     && let Some(p) = self.parent_item_opt.as_ref()
@@ -4870,53 +6098,60 @@ impl Tab {
                                 }
                             }
                             subscriptions.push(Subscription::run_with(
-                                Wrapper { path: path.clone(), controller: controller.clone() },
+                                Wrapper {
+                                    path: path.clone(),
+                                    controller: controller.clone(),
+                                },
                                 |Wrapper { path, controller }| {
                                     let path = path.clone();
                                     let controller = controller.clone();
-                                    stream::channel(1, |mut output: futures::channel::mpsc::Sender<_>| async move {
-                                        let message = {
-                                            let start = Instant::now();
-                                            match calculate_dir_size(&path, controller).await {
-                                                Ok(size) => {
-                                                    log::debug!(
-                                                        "calculated directory size of {} in {:?}",
-                                                        path.display(),
-                                                        start.elapsed()
-                                                    );
-                                                    Message::DirectorySize(
-                                                        path.clone(),
-                                                        DirSize::Directory(size),
+                                    stream::channel(
+                                        1,
+                                        |mut output: futures::channel::mpsc::Sender<_>| async move {
+                                            let message = {
+                                                let mut requests = StorageRequests::default();
+                                                let request = requests.start();
+                                                let worker_request = request.clone();
+                                                let location = Location::Path(path.clone());
+                                                let worker_path = path.clone();
+                                                let result = request
+                                                    .run_background(
+                                                        &location,
+                                                        "directory-size",
+                                                        move || {
+                                                            calculate_dir_size(
+                                                                &worker_path,
+                                                                &controller,
+                                                                &worker_request,
+                                                            )
+                                                        },
                                                     )
-                                                }
+                                                    .await;
+                                                let Some(result) = result else {
+                                                    return;
+                                                };
+                                                let size = match result {
+                                                    Ok(size) => DirSize::Directory(size),
+                                                    Err(error) => DirSize::Error(error.to_string()),
+                                                };
+                                                Message::DirectorySize(path.clone(), size)
+                                            };
+
+                                            match output.send(message).await {
+                                                Ok(()) => {}
                                                 Err(err) => {
                                                     log::warn!(
-                                                        "failed to calculate directory size of {}: {}",
+                                                        "failed to send directory size for {}: {}",
                                                         path.display(),
                                                         err
                                                     );
-                                                    Message::DirectorySize(
-                                                        path.clone(),
-                                                        DirSize::Error(err.to_string()),
-                                                    )
                                                 }
                                             }
-                                        };
 
-                                        match output.send(message).await {
-                                            Ok(()) => {}
-                                            Err(err) => {
-                                                log::warn!(
-                                                    "failed to send directory size for {}: {}",
-                                                    path.display(),
-                                                    err
-                                                );
-                                            }
-                                        }
-
-                                        std::future::pending().await
-                                    })
-                                }
+                                            std::future::pending().await
+                                        },
+                                    )
+                                },
                             ));
                         }
                     }
@@ -4924,117 +6159,29 @@ impl Tab {
             }
         }
 
-        // Load search items incrementally
-        if let Location::Search(search_location, term, show_hidden, start) = &self.location {
-            let location = self.location.clone();
-            let search_location = search_location.clone();
-            let term = term.clone();
-            let show_hidden = *show_hidden;
-            let start = *start;
-            #[derive(Debug, Hash, Clone)]
-            struct Wrapper {
-                location: Location,
-                search_location: SearchLocation,
-                term: String,
-                show_hidden: bool,
-                start: Instant,
-            }
-
-            subscriptions.push(Subscription::run_with(
-                Wrapper {
-                    location: location.clone(),
-                    search_location: search_location.clone(),
-                    term: term.clone(),
-                    show_hidden,
-                    start,
-                },
-                |wrapper| {
-                    let wrapper = wrapper.clone();
-                    stream::channel(
-                        2,
-                        move |mut output: futures::channel::mpsc::Sender<Message>| async move {
-                            let Wrapper {
-                                location,
-                                search_location,
-                                term,
-                                show_hidden,
-                                start,
-                            } = wrapper;
-                            //TODO: optimal size?
-                            let (results_tx, results_rx) = mpsc::channel(65536);
-
-                            let ready = Arc::new(atomic::AtomicBool::new(false));
-                            let last_modified_opt = Arc::new(RwLock::new(None));
-                            output
-                                .send(Message::SearchContext(
-                                    location.clone(),
-                                    SearchContextWrapper(Some(SearchContext {
-                                        results_rx,
-                                        ready: ready.clone(),
-                                        last_modified_opt: last_modified_opt.clone(),
-                                    })),
-                                ))
-                                .await
-                                .unwrap();
-
-                            let (watch_tx, mut watch_rx) = tokio::sync::watch::channel(true);
-                            {
-                                tokio::task::spawn_blocking(move || {
-                                    scan_search(
-                                        &search_location,
-                                        &term,
-                                        show_hidden,
-                                        move |search_item| -> bool {
-                                            // Don't send if the result is too old
-                                            if let Some(last_modified) =
-                                                *last_modified_opt.read().unwrap()
-                                                && let SearchItem::Path(_, _, ref metadata) =
-                                                    search_item
-                                            {
-                                                if let Ok(modified) = metadata.modified() {
-                                                    if modified < last_modified {
-                                                        return true;
-                                                    }
-                                                } else {
-                                                    return true;
-                                                }
-                                            }
-
-                                            match results_tx.blocking_send(search_item) {
-                                                Ok(()) => {
-                                                    if ready.swap(true, atomic::Ordering::SeqCst) {
-                                                        true
-                                                    } else {
-                                                        // Wake up update method
-                                                        watch_tx.send(false).is_ok()
-                                                    }
-                                                }
-                                                Err(_) => false,
-                                            }
-                                        },
-                                    );
-                                    log::info!(
-                                        "searched for {:?} in {} in {:?}",
-                                        term,
-                                        search_location,
-                                        start.elapsed(),
-                                    );
-                                });
+        if let Some(search) = &self.search
+            && search.phase == SearchPhase::Scanning
+        {
+            subscriptions.push(Subscription::run_with(search.run.clone(), |run| {
+                let run = run.clone();
+                stream::channel(
+                    1,
+                    move |mut output: futures::channel::mpsc::Sender<Message>| async move {
+                        let (sender, mut receiver) = watch::channel(None);
+                        let consume = async move {
+                            while receiver.changed().await.is_ok() {
+                                let update = receiver.borrow_and_update().clone();
+                                if let Some(update) = update
+                                    && output.send(Message::SearchResults(update)).await.is_err()
+                                {
+                                    break;
+                                }
                             }
-
-                            while watch_rx.changed().await.is_ok() {
-                                let is_ready = *watch_rx.borrow_and_update();
-                                let _ = output.send(Message::SearchReady(is_ready)).await;
-                            }
-
-                            // Send final ready
-                            let _ = output.send(Message::SearchReady(true)).await;
-
-                            std::future::pending().await
-                        },
-                    )
-                },
-            ));
+                        };
+                        futures::future::join(run.start(sender), consume).await;
+                    },
+                )
+            }));
         }
 
         if let Some(path) = self
@@ -5052,43 +6199,21 @@ impl Tab {
                         |mut output: futures::channel::mpsc::Sender<_>| async move {
                             let message = {
                                 let path = path.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    let start = Instant::now();
-                                    match tab_complete(&path) {
-                                        Ok(completions) => {
-                                            log::info!(
-                                                "tab completed {} in {:?}",
-                                                path.display(),
-                                                start.elapsed()
-                                            );
-                                            Message::TabComplete(path.clone(), completions)
-                                        }
-                                        Err(err) => {
-                                            log::warn!(
-                                                "failed to tab complete {}: {}",
-                                                path.display(),
-                                                err
-                                            );
-                                            Message::TabComplete(path.clone(), Vec::new())
-                                        }
-                                    }
-                                })
-                                .await
-                                .unwrap()
+                                let location =
+                                    Location::Path(path.parent().unwrap_or(&path).to_owned());
+                                let mut state = StorageRequests::default();
+                                state
+                                    .start()
+                                    .run_background(&location, "autocomplete", move || {
+                                        let completions = tab_complete(&path).unwrap_or_default();
+                                        Message::TabComplete(path, completions)
+                                    })
+                                    .await
                             };
 
-                            match output.send(message).await {
-                                Ok(()) => {}
-                                Err(err) => {
-                                    log::warn!(
-                                        "failed to send tab completion for {}: {}",
-                                        path.display(),
-                                        err
-                                    );
-                                }
+                            if let Some(message) = message {
+                                let _ = output.send(message).await;
                             }
-
-                            std::future::pending().await
                         },
                     )
                 },
@@ -5118,6 +6243,32 @@ impl Tab {
         });
         changed.then_some(Message::Drag(Some(rect)))
     }
+}
+
+pub(crate) fn search_header_button<'a, M: Clone + 'static>(
+    action: Option<M>,
+    close: bool,
+) -> Element<'a, M> {
+    let label = if close {
+        fl!("search-close")
+    } else if action.is_some() {
+        fl!("search-input")
+    } else {
+        fl!("search-unsupported")
+    };
+    let icon = widget::tooltip(
+        widget::icon::from_name("system-search-symbolic").size(16),
+        widget::text::body(label.clone()),
+        widget::tooltip::Position::Bottom,
+    );
+    let button = widget::button::custom(icon)
+        .on_press_maybe(action)
+        .padding(8)
+        .class(theme::Button::Icon)
+        .selected(close);
+    #[cfg(feature = "a11y")]
+    let button = button.name(label);
+    button.into()
 }
 
 pub fn respond_to_scroll_direction(delta: ScrollDelta, modifiers: &Modifiers) -> Option<Message> {
@@ -5209,6 +6360,280 @@ mod tests {
     use crate::config::{IconSizes, TabConfig, ThumbCfg};
     use crate::scan::scan_path;
 
+    async fn navigation_commands(tab: &mut Tab, message: Message) -> Vec<super::Command> {
+        use cosmic::iced::futures::StreamExt;
+        use cosmic::iced::runtime::{Action, task};
+
+        let mut outcomes = Vec::new();
+        for command in tab.update(message, Modifiers::empty()) {
+            if let super::Command::Iced(task_wrapper) = command {
+                if let Some(mut responses) = task::into_stream(task_wrapper.0) {
+                    while let Some(action) = responses.next().await {
+                        if let Action::Output(message) = action {
+                            outcomes.extend(tab.update(message, Modifiers::empty()));
+                        }
+                    }
+                }
+            } else {
+                outcomes.push(command);
+            }
+        }
+        outcomes
+    }
+
+    #[test]
+    fn folder_filter_is_local_scoped_and_visible_selection_remains_safe() -> io::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().to_path_buf();
+        fs::write(root.join("budget.ods"), "")?;
+        fs::write(root.join("report.txt"), "")?;
+        fs::create_dir(root.join("nested"))?;
+        fs::write(root.join("nested/budget.ods"), "")?;
+
+        let home = Location::Path(root.clone());
+        let mut tab = Tab::new(
+            home.clone(),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(scan_path(&root, IconSizes::default()));
+        let sort = tab.sort_options();
+        assert_eq!(tab.visible_indices().unwrap().len(), 3);
+        let anchor = cosmic::iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 40.0 };
+        tab.scroll_opt = Some(anchor);
+        let modifiers = Modifiers::empty();
+
+        tab.update(Message::FolderFilterActivate, modifiers);
+        tab.update(Message::FolderFilterInput("budget".into()), modifiers);
+        tab.update(Message::SelectAll, modifiers);
+        assert_eq!(
+            tab.selected_locations(),
+            vec![Location::Path(root.join("budget.ods"))]
+        );
+        assert_eq!(tab.sort_options(), sort);
+        assert_eq!(tab.visible_indices().unwrap().len(), 1);
+        assert!(tab.search_status().is_none());
+
+        let report = tab
+            .items_opt()
+            .unwrap()
+            .iter()
+            .position(|item| item.name == "report.txt")
+            .unwrap();
+        tab.update(Message::DoubleClick(Some(report)), modifiers);
+        assert_eq!(tab.location, home);
+        assert!(!tab.items_opt().unwrap()[report].state.selected);
+        tab.select_paths(vec![root.join("report.txt")]);
+        assert!(tab.selected_locations().is_empty());
+
+        tab.update(Message::FolderFilterClear, modifiers);
+        assert_eq!(tab.scroll_opt.unwrap().y, anchor.y);
+        assert!(
+            tab.items_opt()
+                .unwrap()
+                .iter()
+                .all(|item| tab.item_matches_filter(item))
+        );
+        assert_eq!(tab.items_opt().unwrap().len(), 3);
+        assert_eq!(tab.visible_indices().unwrap().len(), 3);
+
+        tab.update(Message::FolderFilterActivate, modifiers);
+        tab.update(Message::FolderFilterInput("absent".into()), modifiers);
+        tab.change_location(&Location::Path(root.join("nested")), None);
+        assert!(!tab.folder_filter_active());
+        Ok(())
+    }
+
+    #[test]
+    fn search_presentation_identifies_parents_without_claiming_a_relevance_column_sort()
+    -> io::Result<()> {
+        use std::time::Instant;
+
+        use crate::item::item_from_path;
+        use crate::location::SearchLocation;
+
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        let nested = root.join("Finance");
+        fs::create_dir(&nested)?;
+        let first = root.join("résumé-final.odt");
+        let second = nested.join("résumé-final.odt");
+        let standalone = root.join("résumé-original.odt");
+        for path in [&first, &second, &standalone] {
+            fs::write(path, "")?;
+        }
+        let mut tab = Tab::new(
+            Location::Search(
+                SearchLocation::Path(root.to_path_buf()),
+                "résumé".into(),
+                false,
+                Instant::now(),
+            ),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(
+            [&first, &second, &standalone]
+                .into_iter()
+                .map(|path| item_from_path(path.clone(), IconSizes::default()).unwrap())
+                .collect(),
+        );
+        let items = tab.items_opt().unwrap();
+        assert!(tab.search_parent_caption(&items[0]).is_some());
+        assert_eq!(
+            tab.search_parent_caption(&items[1]).as_deref(),
+            Some("Finance")
+        );
+        assert!(tab.search_parent_caption(&items[2]).is_none());
+        assert_eq!(
+            Tab::search_result_parent(&items[1]),
+            Some(nested.display().to_string())
+        );
+
+        assert!(tab.list_heading_sort().is_none());
+        tab.update(
+            Message::SearchSort(super::SearchOrder::Name),
+            Modifiers::empty(),
+        );
+        assert_eq!(
+            tab.list_heading_sort(),
+            Some((super::HeadingOptions::Name, true))
+        );
+        tab.update(
+            Message::SearchSort(super::SearchOrder::Modified),
+            Modifiers::empty(),
+        );
+        assert_eq!(
+            tab.list_heading_sort(),
+            Some((super::HeadingOptions::Modified, false))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_search_click_targets_the_same_file_after_ranked_rows_move() -> io::Result<()> {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::item::item_from_path;
+        use crate::location::SearchLocation;
+        use crate::search_match::{MatchQuality, RankKey};
+
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        let original = root.join("report-draft.txt");
+        let later = root.join("report");
+        fs::write(&original, "")?;
+        fs::write(&later, "")?;
+        let mut tab = Tab::new(
+            Location::Search(
+                SearchLocation::Path(root.to_path_buf()),
+                "report".into(),
+                false,
+                Instant::now(),
+            ),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        let generation = tab.search.as_ref().unwrap().run.generation;
+        let click = Message::SearchRow(
+            Arc::new(super::SearchRowKey {
+                generation,
+                path: original.clone(),
+            }),
+            super::SearchRowInteraction::Click,
+        );
+        // The exact match reached first position after this click was queued.
+        tab.set_items(vec![
+            item_from_path(later.clone(), IconSizes::default()).unwrap(),
+            item_from_path(original.clone(), IconSizes::default()).unwrap(),
+        ]);
+        tab.search.as_mut().unwrap().rows = vec![
+            RankKey::new(later, MatchQuality::ExactName, None),
+            RankKey::new(original.clone(), MatchQuality::Prefix, None),
+        ];
+
+        assert_eq!(tab.click_index(&click), Some(1));
+        tab.update(click.clone(), Modifiers::empty());
+        assert_eq!(tab.selected_locations(), vec![Location::Path(original)]);
+
+        tab.update(Message::SearchSubmit, Modifiers::empty());
+        assert_eq!(tab.click_index(&click), None);
+        tab.update(click, Modifiers::empty());
+        assert!(tab.selected_locations().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn search_generations_reject_late_updates_after_returning_to_the_same_query() -> io::Result<()>
+    {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::location::SearchLocation;
+        use crate::scan::{SearchPhase, SearchSource, SearchUpdate};
+
+        let temporary = tempfile::tempdir()?;
+        let scope = SearchLocation::Path(temporary.path().to_path_buf());
+        let search_a = Location::Search(scope.clone(), "a".into(), false, Instant::now());
+        let search_b = Location::Search(scope, "b".into(), false, Instant::now());
+        let mut tab = Tab::new(
+            search_a.clone(),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        let first = tab.search.as_ref().unwrap().run.generation;
+        tab.change_location(&search_b, None);
+        let second = tab.search.as_ref().unwrap().run.generation;
+        tab.change_location(&search_a, None);
+        let third = tab.search.as_ref().unwrap().run.generation;
+        assert!(first < second && second < third);
+
+        let done = |generation| {
+            Message::SearchResults(Arc::new(SearchUpdate {
+                generation,
+                phase: SearchPhase::Complete,
+                source: SearchSource::Direct,
+                rows: Vec::new(),
+                matched: 15,
+                has_more: false,
+            }))
+        };
+
+        tab.update(done(first), Modifiers::empty());
+        tab.update(done(second), Modifiers::empty());
+        let status = tab.search_status().unwrap();
+        assert_eq!(status.phase, SearchPhase::Scanning);
+        assert_eq!(status.matched, 0);
+
+        tab.update(Message::SearchStop, Modifiers::empty());
+        tab.update(done(third), Modifiers::empty());
+        let status = tab.search_status().unwrap();
+        assert_eq!(status.phase, SearchPhase::Stopped);
+        assert_eq!(status.matched, 0);
+
+        tab.update(Message::SearchSubmit, Modifiers::empty());
+        let fourth = tab.search.as_ref().unwrap().run.generation;
+        assert!(fourth > third);
+        tab.update(done(fourth), Modifiers::empty());
+        let status = tab.search_status().unwrap();
+        assert_eq!(status.phase, SearchPhase::Complete);
+        assert_eq!(status.matched, 15);
+        Ok(())
+    }
+
     // Boilerplate for tab tests. Checks if simulated clicks selected items.
     fn tab_selects_item(
         clicks: &[usize],
@@ -5244,7 +6669,7 @@ mod tests {
         Ok(())
     }
 
-    fn tab_history() -> io::Result<(TempDir, Tab, Vec<PathBuf>)> {
+    async fn tab_history() -> io::Result<(TempDir, Tab, Vec<PathBuf>)> {
         let fs = simple_fs(NUM_FILES, NUM_NESTED, NUM_DIRS, NUM_NESTED, NAME_LEN)?;
         let path = fs.path();
         let mut tab = Tab::new(
@@ -5280,10 +6705,7 @@ mod tests {
                 "Emitting Message::Location(Location::Path(\"{}\"))",
                 dir.display()
             );
-            tab.update(
-                Message::Location(Location::Path(dir.clone())),
-                Modifiers::empty(),
-            );
+            navigation_commands(&mut tab, Message::Location(Location::Path(dir.clone()))).await;
         }
         trace!("Tab history: {:?}", tab.history);
 
@@ -5346,8 +6768,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn tab_location_changes_location() -> io::Result<()> {
+    #[tokio::test]
+    async fn tab_location_changes_location() -> io::Result<()> {
         let fs = simple_fs(NUM_FILES, NUM_NESTED, NUM_DIRS, NUM_NESTED, NAME_LEN)?;
         let path = fs.path();
 
@@ -5369,10 +6791,11 @@ mod tests {
             "Emitting Message::Location(Location::Path(\"{}\"))",
             next_dir.display()
         );
-        tab.update(
+        navigation_commands(
+            &mut tab,
             Message::Location(Location::Path(next_dir.clone())),
-            Modifiers::empty(),
-        );
+        )
+        .await;
 
         // Validate that the tab's path updated
         // NOTE: `items_opt` is set to None with Message::Location so this ONLY checks for equal paths
@@ -5386,20 +6809,132 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn navigation_resolves_a_directory_symlink_and_selects_a_typed_file() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir()?;
+        let directory = fixture.path().join("real");
+        fs::create_dir(&directory)?;
+        let file = directory.join("report.txt");
+        fs::write(&file, [])?;
+        let link = fixture.path().join("alias");
+        symlink(&directory, &link)?;
+
+        let mut tab = Tab::new(
+            Location::Path(fixture.path().to_owned()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        navigation_commands(&mut tab, Message::Location(Location::Path(link))).await;
+        assert_eq_tab_path(&tab, &directory);
+
+        tab.update(
+            Message::EditLocation(Some(Location::Path(file.clone()).into())),
+            Modifiers::empty(),
+        );
+        let outcomes = navigation_commands(&mut tab, Message::EditLocationSubmit).await;
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            super::Command::ChangeLocation(_, Location::Path(path), Some(selection))
+                if path == &directory && selection == &[file.clone()]
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn listing_keeps_sort_cache_when_visibility_changes() -> io::Result<()> {
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir()?;
+        fs::write(temp.path().join("visible"), [])?;
+        fs::write(temp.path().join(".hidden-file"), [])?;
+        let mut tab = Tab::new(
+            Location::Path(temp.path().to_owned()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(scan_path(&temp.path().to_owned(), IconSizes::default()));
+        let sorted = tab.sorted_indices().unwrap();
+        assert_eq!(sorted.len(), 2);
+        tab.config.show_hidden = false;
+        assert_eq!(tab.visible_indices().unwrap().len(), 1);
+        tab.config.show_hidden = true;
+        assert_eq!(tab.visible_indices().unwrap().len(), 2);
+        assert!(Arc::ptr_eq(&sorted, &tab.sorted_indices().unwrap()));
+        tab.sort_direction = !tab.sort_direction;
+        let reversed = tab.sorted_indices().unwrap();
+        assert_eq!(sorted[0], reversed[1]);
+        assert!(!Arc::ptr_eq(&sorted, &reversed));
+        Ok(())
+    }
+
+    #[test]
+    fn listing_refresh_preserves_selection_and_focus_by_location() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::write(&first, [])?;
+        fs::write(&second, [])?;
+        let mut tab = Tab::new(
+            Location::Path(temp.path().to_owned()),
+            TabConfig::default(),
+            ThumbCfg::default(),
+            None,
+            widget::Id::unique(),
+            None,
+        );
+        tab.set_items(scan_path(&temp.path().to_owned(), IconSizes::default()));
+        let items = tab.items_opt.as_mut().unwrap();
+        let first_index = items
+            .iter()
+            .position(|item| item.path_opt() == Some(&first))
+            .unwrap();
+        let second_index = items
+            .iter()
+            .position(|item| item.path_opt() == Some(&second))
+            .unwrap();
+        items[first_index].state.selected = true;
+        items[second_index].state.highlighted = true;
+        tab.select_focus = Some(first_index);
+        tab.select_range = Some((first_index, second_index));
+        tab.last_right_click = Some(first_index);
+
+        let mut replacement = scan_path(&temp.path().to_owned(), IconSizes::default());
+        replacement.reverse();
+        tab.set_items(replacement);
+        assert_eq!(tab.select_focus, Some(second_index));
+        assert_eq!(tab.select_range, Some((second_index, first_index)));
+        assert_eq!(tab.last_right_click, Some(second_index));
+        let items = tab.items_opt.as_ref().unwrap();
+        assert_eq!(items[second_index].path_opt(), Some(&first));
+        assert!(items[second_index].state.selected);
+        assert_eq!(items[first_index].path_opt(), Some(&second));
+        assert!(items[first_index].state.highlighted);
+        Ok(())
+    }
+
     #[test]
     fn tab_click_single_selects_item() -> io::Result<()> {
         // Select the second directory with no keys held down
         tab_selects_item(&[1], Modifiers::empty(), &[false, true])
     }
 
-    #[test]
-    fn tab_click_double_opens_folder() -> io::Result<()> {
+    #[tokio::test]
+    async fn tab_click_double_opens_folder() -> io::Result<()> {
         let (fs, mut tab) = tab_click_new(NUM_FILES, NUM_NESTED, NUM_DIRS, NUM_NESTED, NAME_LEN)?;
         let path = fs.path();
 
         // Simulate double clicking second directory
         debug!("Emitting double click Message::DoubleClick(Some(1))");
-        tab.update(Message::DoubleClick(Some(1)), Modifiers::empty());
+        navigation_commands(&mut tab, Message::DoubleClick(Some(1))).await;
 
         // Path to second directory
         let second_dir = read_dir_sorted(path)?
@@ -5420,37 +6955,37 @@ mod tests {
         tab_selects_item(&[0, 1], Modifiers::CTRL, &[true, true])
     }
 
-    #[test]
-    fn tab_gonext_moves_forward_in_history() -> io::Result<()> {
-        let (fs, mut tab, dirs) = tab_history()?;
+    #[tokio::test]
+    async fn tab_gonext_moves_forward_in_history() -> io::Result<()> {
+        let (fs, mut tab, dirs) = tab_history().await?;
         let path = fs.path();
 
         // Rewind to the start
         for _ in 0..dirs.len() {
             debug!("Emitting Message::GoPrevious to rewind to the start",);
-            tab.update(Message::GoPrevious, Modifiers::empty());
+            navigation_commands(&mut tab, Message::GoPrevious).await;
         }
         assert_eq_tab_path(&tab, path);
 
         // Back to the future. Directories should be in the order they were opened.
         for dir in dirs {
             debug!("Emitting Message::GoNext",);
-            tab.update(Message::GoNext, Modifiers::empty());
+            navigation_commands(&mut tab, Message::GoNext).await;
             assert_eq_tab_path(&tab, &dir);
         }
 
         Ok(())
     }
 
-    #[test]
-    fn tab_goprev_moves_backward_in_history() -> io::Result<()> {
-        let (fs, mut tab, dirs) = tab_history()?;
+    #[tokio::test]
+    async fn tab_goprev_moves_backward_in_history() -> io::Result<()> {
+        let (fs, mut tab, dirs) = tab_history().await?;
         let path = fs.path();
 
         for dir in dirs.into_iter().rev() {
             assert_eq_tab_path(&tab, &dir);
             debug!("Emitting Message::GoPrevious",);
-            tab.update(Message::GoPrevious, Modifiers::empty());
+            navigation_commands(&mut tab, Message::GoPrevious).await;
         }
         assert_eq_tab_path(&tab, path);
 
@@ -5519,8 +7054,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn tab_locationup_moves_up_hierarchy() -> io::Result<()> {
+    #[tokio::test]
+    async fn tab_locationup_moves_up_hierarchy() -> io::Result<()> {
         let fs = simple_fs(0, NUM_NESTED, NUM_DIRS, 0, NAME_LEN)?;
         let path = fs.path();
         let mut next_dir = filter_dirs(path)?
@@ -5538,7 +7073,7 @@ mod tests {
         // This will eventually yield false once root is hit
         while next_dir.pop() {
             debug!("Emitting Message::LocationUp",);
-            tab.update(Message::LocationUp, Modifiers::empty());
+            navigation_commands(&mut tab, Message::LocationUp).await;
             assert_eq_tab_path(&tab, &next_dir);
         }
 
@@ -5622,6 +7157,29 @@ mod tests {
     }
 
     #[test]
+    fn directory_child_count_keeps_error_and_limit_distinct_from_empty() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert_eq!(
+            super::count_directory_children(directory.path(), 1)?,
+            Some(0)
+        );
+        fs::write(directory.path().join("first"), [])?;
+        fs::write(directory.path().join("second"), [])?;
+        assert_eq!(
+            super::count_directory_children(directory.path(), 2)?,
+            Some(2)
+        );
+        assert_eq!(super::count_directory_children(directory.path(), 1)?, None);
+        assert_eq!(
+            super::count_directory_children(&directory.path().join("missing"), 2)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
     fn item_thumbnail_text_preview_small_utf8_returns_text() -> io::Result<()> {
         let dir = TempDir::new()?;
         let path = dir.path().join("preview.txt");
@@ -5629,6 +7187,7 @@ mod tests {
         let metadata = fs::metadata(&path)?;
         let item_metadata = ItemMetadata::Path {
             metadata,
+            link_metadata: None,
             children_opt: None,
         };
         let thumb = ItemThumbnail::new(
@@ -5655,6 +7214,7 @@ mod tests {
         let metadata = fs::metadata(&path)?;
         let item_metadata = ItemMetadata::Path {
             metadata,
+            link_metadata: None,
             children_opt: None,
         };
         let thumb = ItemThumbnail::new(
@@ -5682,6 +7242,7 @@ mod tests {
         let metadata = fs::metadata(&path)?;
         let item_metadata = ItemMetadata::Path {
             metadata,
+            link_metadata: None,
             children_opt: None,
         };
         let thumb = ItemThumbnail::new(

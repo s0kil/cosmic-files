@@ -14,6 +14,7 @@ icu = { version = "2.4.0", features = ["compiled_data"] }
 cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", optional = true }
 cosmic-mime-apps = { git = "https://github.com/pop-os/cosmic-mime-apps.git", optional = true }
 dirs = "7.0.0"
+fastrand = "2"
 gio = { version = "0.22", optional = true }
 glib = { version = "0.22", optional = true }
 glob = "0.3"
@@ -32,7 +33,7 @@ serde = { version = "1", features = ["serde_derive"] }
 shlex = { version = "2.0" }
 tempfile = "3"
 tikv-jemallocator = { version = "0.7", optional = true }
-tokio = { version = "1", features = ["process", "sync"] }
+tokio = { version = "1", features = ["macros", "process", "sync"] }
 url = "2.5"
 walkdir = "2.5.0"
 wayland-client = { version = "0.31.15", optional = true }
@@ -75,7 +76,6 @@ features = ["fs", "io", "macros", "polling", "runtime"]
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
 default-features = false
-#TODO: a11y feature crashes
 features = [
     "about",
     "advanced-shaping",
@@ -85,6 +85,11 @@ features = [
     "winit",
     "surface-message",
 ]
+
+# Use the same Iced accessibility types as the libcosmic widget implementation.
+[dependencies.iced_accessibility]
+git = "https://github.com/pop-os/libcosmic.git"
+optional = true
 
 # Default features - time + jiff
 [dependencies.zip]
@@ -115,6 +120,8 @@ name = "gvfs"
 required-features = ["gvfs"]
 
 [features]
+# In-process local filename cache, independently enabled per explicit root.
+experimental-search-index = []
 default = [
     "bzip2",
     "dbus-config",
@@ -126,6 +133,7 @@ default = [
     "wayland",
     "wgpu",
 ]
+a11y = ["dep:iced_accessibility", "libcosmic/a11y"]
 dbus-config = ["libcosmic/dbus-config"]
 desktop = ["libcosmic/desktop", "dep:cosmic-mime-apps", "dep:xdg"]
 desktop-applet = []
@@ -149,6 +157,7 @@ uzers = "0.12.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procfs = "0.18"
+rustix = { version = "1.1", features = ["fs"] }
 
 [build-dependencies]
 xdgen = "0.1"
@@ -156,7 +165,6 @@ xdgen = "0.1"
 [dev-dependencies]
 # cap-std = "3"
 # cap-tempfile = "3"
-fastrand = "2"
 test-log = "0.2"
 tokio = { version = "1", features = ["rt", "macros"] }
 

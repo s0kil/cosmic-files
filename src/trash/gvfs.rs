@@ -1,6 +1,5 @@
 use gio::prelude::*;
 use mime_guess::mime;
-use regex::Regex;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::config::IconSizes;
 use crate::err_str;
-use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail, SearchItem, folder_icon};
+use crate::item::{DirSize, Item, ItemMetadata, ItemState, ItemThumbnail, folder_icon};
 use crate::location::Location;
 use crate::mime_icon::{mime_for_path, mime_icon};
 use crate::trash::{Trash, TrashExt, TrashItemSize, trash_files_dir};
@@ -20,6 +19,12 @@ pub struct TrashItem {
     pub original_path: PathBuf,
     size: TrashItemSize,
     pub time_deleted: Option<SystemTime>,
+}
+
+impl TrashItem {
+    pub(crate) fn search_info(&self) -> (PathBuf, TrashItemSize) {
+        (PathBuf::from(self.file.uri().as_str()), self.size)
+    }
 }
 
 const SCAN_ATTRIBUTES: &str = "standard::name,\
@@ -182,6 +187,101 @@ pub fn item_from_trash_child(
     Some(item_from_trash_entry(entry, size, sizes))
 }
 
+pub(crate) enum TrashWalk {
+    Complete,
+    Partial,
+    Stopped,
+}
+
+pub(crate) fn visit_trash_entries(
+    count_children: bool,
+    running: impl Fn() -> bool,
+    mut visit: impl FnMut(TrashItem) -> bool,
+) -> Result<TrashWalk, gio::glib::Error> {
+    let enumerator = trash_file().enumerate_children(
+        SCAN_ATTRIBUTES,
+        gio::FileQueryInfoFlags::NONE,
+        gio::Cancellable::NONE,
+    )?;
+    let mut infos = enumerator;
+    let mut outcome = TrashWalk::Complete;
+    while running() {
+        let Some(info) = infos.next() else {
+            return Ok(outcome);
+        };
+        let info = match info {
+            Ok(info) => info,
+            Err(error) => {
+                if count_children {
+                    log::error!("failed to enumerate trash item: {error}");
+                }
+                return Ok(TrashWalk::Partial);
+            }
+        };
+        let Some(original_path) = info
+            .attribute_as_string(gio::FILE_ATTRIBUTE_TRASH_ORIG_PATH)
+            .map(PathBuf::from)
+        else {
+            outcome = TrashWalk::Partial;
+            continue;
+        };
+        let Some(name) = original_path.file_name().map(|name| name.to_os_string()) else {
+            outcome = TrashWalk::Partial;
+            continue;
+        };
+        let time_deleted = info
+            .attribute_as_string(gio::FILE_ATTRIBUTE_TRASH_DELETION_DATE)
+            .and_then(|date| jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", &date).ok())
+            .and_then(|date| date.to_zoned(jiff::tz::TimeZone::system()).ok())
+            .and_then(|date| {
+                (date - jiff::Zoned::UNIX_EPOCH)
+                    .total(jiff::Unit::Second)
+                    .ok()
+            })
+            .and_then(|seconds| {
+                let duration = Duration::try_from_secs_f64(seconds.abs()).ok()?;
+                if seconds < 0.0 {
+                    SystemTime::UNIX_EPOCH.checked_sub(duration)
+                } else {
+                    SystemTime::UNIX_EPOCH.checked_add(duration)
+                }
+            });
+
+        let file = infos.child(&info);
+        let size = if info.file_type() == gio::FileType::Directory {
+            let count = if count_children {
+                match file.enumerate_children(
+                    "standard::name",
+                    gio::FileQueryInfoFlags::NONE,
+                    gio::Cancellable::NONE,
+                ) {
+                    Ok(children) => children.count(),
+                    Err(error) => {
+                        log::error!("failed to enumerate trash directory: {error}");
+                        0
+                    }
+                }
+            } else {
+                0
+            };
+            TrashItemSize::Entries(count)
+        } else {
+            TrashItemSize::Bytes(info.size() as u64)
+        };
+
+        if !visit(TrashItem {
+            file,
+            name,
+            original_path,
+            size,
+            time_deleted,
+        }) {
+            return Ok(TrashWalk::Stopped);
+        }
+    }
+    Ok(TrashWalk::Stopped)
+}
+
 impl TrashExt for Trash {
     fn entries() -> usize {
         let file = trash_file();
@@ -202,106 +302,16 @@ impl TrashExt for Trash {
     }
 
     fn list() -> Result<Vec<TrashItem>, String> {
-        let file = trash_file();
-        let mut infos = file
-            .enumerate_children(
-                SCAN_ATTRIBUTES,
-                gio::FileQueryInfoFlags::NONE,
-                gio::Cancellable::NONE,
-            )
-            .map_err(err_str)?;
-
         let mut items = Vec::new();
-        while let Some(info_res) = infos.next() {
-            let info = match info_res {
-                Ok(ok) => ok,
-                Err(err) => {
-                    log::error!("failed to enumerate trash item: {}", err);
-                    continue;
-                }
-            };
-
-            let Some(original_path) = info
-                .attribute_as_string(gio::FILE_ATTRIBUTE_TRASH_ORIG_PATH)
-                .map(PathBuf::from)
-            else {
-                log::error!(
-                    "trash item {} does not have {} attribute",
-                    info.name().display(),
-                    gio::FILE_ATTRIBUTE_TRASH_ORIG_PATH
-                );
-                continue;
-            };
-            let Some(name) = original_path.file_name().map(|x| x.to_os_string()) else {
-                log::error!("original path {} has no filename", original_path.display());
-                continue;
-            };
-
-            let mut time_deleted = None;
-            match info.attribute_as_string(gio::FILE_ATTRIBUTE_TRASH_DELETION_DATE) {
-                Some(deletion_date) => {
-                    match jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", &deletion_date) {
-                        Ok(dt) => {
-                            match dt.to_zoned(jiff::tz::TimeZone::system()).and_then(|zoned| {
-                                (zoned - jiff::Zoned::UNIX_EPOCH).total(jiff::Unit::Second)
-                            }) {
-                                Ok(ok) => {
-                                    time_deleted =
-                                        Some(SystemTime::UNIX_EPOCH + Duration::from_secs_f64(ok));
-                                }
-                                Err(err) => {
-                                    log::error!(
-                                        "failed to convert deletion date {}: {}",
-                                        deletion_date,
-                                        err
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            log::error!("failed to parse deletion date {}: {}", deletion_date, err);
-                        }
-                    }
-                }
-                None => {
-                    log::error!(
-                        "trash item {} does not have {} attribute",
-                        info.name().display(),
-                        gio::FILE_ATTRIBUTE_TRASH_DELETION_DATE
-                    );
-                }
-            }
-
-            let size = if matches!(info.file_type(), gio::FileType::Directory) {
-                let entries = match file.enumerate_children(
-                    "standard::name",
-                    gio::FileQueryInfoFlags::NONE,
-                    gio::Cancellable::NONE,
-                ) {
-                    Ok(child_infos) => child_infos.count(),
-                    Err(err) => {
-                        log::error!(
-                            "failed to enumerate trash directory {}: {}",
-                            name.display(),
-                            err
-                        );
-                        0
-                    }
-                };
-                TrashItemSize::Entries(entries)
-            } else {
-                TrashItemSize::Bytes(info.size() as u64)
-            };
-
-            items.push(TrashItem {
-                file: infos.child(&info),
-                name,
-                original_path,
-                size,
-                time_deleted,
-            });
-        }
-
+        visit_trash_entries(
+            true,
+            || true,
+            |item| {
+                items.push(item);
+                true
+            },
+        )
+        .map_err(err_str)?;
         Ok(items)
     }
 
@@ -343,23 +353,5 @@ impl TrashExt for Trash {
         }
 
         items
-    }
-
-    fn scan_search<F: Fn(SearchItem) -> bool + Sync>(callback: F, regex: &Regex) {
-        let entries = match Self::list() {
-            Ok(entries) => entries,
-            Err(err) => {
-                log::warn!("failed to read trash items: {err}");
-                return;
-            }
-        };
-
-        for entry in entries {
-            let name = entry.name.to_string_lossy();
-            let size = entry.size;
-            if regex.is_match(&name) && !callback(SearchItem::Trash(entry, size)) {
-                break;
-            }
-        }
     }
 }

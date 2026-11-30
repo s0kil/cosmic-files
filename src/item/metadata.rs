@@ -7,6 +7,7 @@ use crate::trash::{TrashItem, TrashItemSize};
 pub enum ItemMetadata {
     Path {
         metadata: Metadata,
+        link_metadata: Option<Box<Metadata>>,
         children_opt: Option<usize>,
     },
     Trash {
@@ -29,6 +30,17 @@ pub enum ItemMetadata {
 }
 
 impl ItemMetadata {
+    pub(crate) fn path_entry_metadata(&self) -> Option<&Metadata> {
+        match self {
+            Self::Path {
+                metadata,
+                link_metadata,
+                ..
+            } => Some(link_metadata.as_deref().unwrap_or(metadata)),
+            _ => None,
+        }
+    }
+
     pub fn is_dir(&self) -> bool {
         match self {
             Self::Path { metadata, .. } => metadata.is_dir(),

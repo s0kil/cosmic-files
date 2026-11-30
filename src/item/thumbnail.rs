@@ -1,9 +1,11 @@
 use cosmic::widget;
 use image::{DynamicImage, ImageReader};
 use mime_guess::mime;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::process::{Command, ExitStatus};
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
 use crate::format_size;
@@ -12,11 +14,72 @@ use crate::large_image::{exceeds_memory_limit, should_use_tiling};
 use crate::thumbnail_cacher::{CachedThumbnail, ThumbnailCacher, ThumbnailSize};
 use crate::thumbnailer::thumbnailer;
 
-/// Maximum bytes of text to pass to the editor for preview; caps shaping work to avoid blocking.
-/// Files larger than this get a truncated preview (first N bytes only).
-const TEXT_PREVIEW_MAX_BYTES: usize = 256 * 1024; // 256 KiB
+/// Bound shaping separately from file I/O. These limits apply to actual text passed to Iced.
+const TEXT_PREVIEW_READ_BYTES: usize = 256 * 1024;
+const TEXT_PREVIEW_SHAPED_BYTES: usize = 16 * 1024;
+const TEXT_PREVIEW_LINE_BYTES: usize = 2 * 1024;
+const TEXT_PREVIEW_LINES: usize = 128;
+const EXTERNAL_THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum file size (bytes) to attempt text preview; files larger than this are skipped entirely.
 const TEXT_PREVIEW_MAX_FILE_BYTES: u64 = 8 * 1000 * 1000; // 8 MiB
+
+fn bounded_preview_text(bytes: &[u8]) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()?,
+    };
+    let mut shaped = String::new();
+    for line in text.split_inclusive('\n').take(TEXT_PREVIEW_LINES) {
+        let available = TEXT_PREVIEW_SHAPED_BYTES.saturating_sub(shaped.len());
+        if available == 0 {
+            break;
+        }
+        let limit = available.min(TEXT_PREVIEW_LINE_BYTES);
+        if line
+            .chars()
+            .any(|char| char.is_control() && !matches!(char, '\r' | '\n' | '\t'))
+        {
+            return None;
+        }
+        if line.len() <= limit {
+            shaped.push_str(line);
+            continue;
+        }
+        let mut end = limit.saturating_sub('…'.len_utf8() + 1);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        if limit >= '…'.len_utf8() + 1 {
+            shaped.push_str(&line[..end]);
+            shaped.push_str("…\n");
+        }
+    }
+    (!shaped.is_empty()).then_some(shaped)
+}
+
+fn run_thumbnailer(mut command: Command, timeout: Duration) -> std::io::Result<ExitStatus> {
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return match result {
+                    Err(error) => Err(error),
+                    _ => Err(std::io::ErrorKind::TimedOut.into()),
+                };
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum ItemThumbnail {
@@ -67,11 +130,7 @@ impl ItemThumbnail {
                         original_dims,
                     );
                 }
-                CachedThumbnail::Failed => {
-                    if mime.type_() != mime::IMAGE {
-                        return Self::NotImage;
-                    }
-                }
+                CachedThumbnail::Failed => return Self::NotImage,
                 CachedThumbnail::RequiresUpdate(size) => {
                     thumbnail_size = size.pixel_size();
                 }
@@ -224,11 +283,14 @@ impl ItemThumbnail {
         {
             tried_supported_file = true;
             // Try built-in svg thumbnailer
-            match fs::read(path) {
-                Ok(data) => {
+            let limit = 8 * 1000 * 1000;
+            let mut data = Vec::new();
+            match File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut data)) {
+                Ok(_) if data.len() as u64 <= limit => {
                     //TODO: validate SVG data
                     return Self::Svg(widget::svg::Handle::from_memory(data));
                 }
+                Ok(_) => {}
                 Err(err) => {
                     log::warn!("failed to read {}: {}", path.display(), err);
                 }
@@ -236,25 +298,13 @@ impl ItemThumbnail {
         } else if mime.type_() == mime::TEXT && check_size("text", TEXT_PREVIEW_MAX_FILE_BYTES) {
             tried_supported_file = true;
             if size > 0 {
-                // Reuse size from metadata above; cap allocation and read
-                let read_cap = (size.min(TEXT_PREVIEW_MAX_BYTES as u64)) as usize;
-                let mut buf = vec![0u8; read_cap];
-                match File::open(path).and_then(|f| {
-                    let n = Read::read(&mut f.take(read_cap as u64), &mut buf)?;
-                    buf.truncate(n);
-                    Ok(())
-                }) {
-                    Ok(()) => {
-                        let text = match std::str::from_utf8(&buf) {
-                            Ok(s) => s.to_string(),
-                            Err(e) => {
-                                // Use only the valid UTF-8 prefix (slice is guaranteed valid by valid_up_to())
-                                std::str::from_utf8(&buf[..e.valid_up_to()])
-                                    .unwrap_or("")
-                                    .to_string()
-                            }
-                        };
-                        if !text.is_empty() {
+                let read_cap = (size.min(TEXT_PREVIEW_READ_BYTES as u64)) as usize;
+                let mut buf = Vec::new();
+                match File::open(path)
+                    .and_then(|file| file.take(read_cap as u64).read_to_end(&mut buf))
+                {
+                    Ok(_) => {
+                        if let Some(text) = bounded_preview_text(&buf) {
                             return Self::Text(widget::text_editor::Content::with_text(&text));
                         }
                     }
@@ -289,8 +339,12 @@ impl ItemThumbnail {
         thumbnail_size: u32,
         thumbnail_dir: Option<&Path>,
     ) -> Option<(Self, NamedTempFile)> {
-        // Try external thumbnailers
+        let deadline = Instant::now() + EXTERNAL_THUMBNAIL_TIMEOUT;
         for thumbnailer in thumbnailer(mime) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
             let is_evince = thumbnailer.exec.starts_with("evince-thumbnailer ");
             let prefix = if is_evince {
                 //TODO: apparmor config for evince-thumbnailer does not allow /tmp/cosmic-files*
@@ -320,33 +374,40 @@ impl ItemThumbnail {
                 }
             };
 
-            let Some(mut command) = thumbnailer.command(path, file.path(), thumbnail_size) else {
+            let Some(command) = thumbnailer.command(path, file.path(), thumbnail_size) else {
                 continue;
             };
-            match command.status() {
+            match run_thumbnailer(command, left) {
                 Ok(status) => {
                     if status.success() {
                         match image::ImageReader::open(file.path())
                             .and_then(ImageReader::with_guessed_format)
                         {
-                            Ok(reader) => match reader.decode().map(DynamicImage::into_rgba8) {
-                                Ok(image) => {
-                                    return Some((
-                                        Self::Image(
-                                            widget::image::Handle::from_rgba(
-                                                image.width(),
-                                                image.height(),
-                                                image.into_raw(),
+                            Ok(mut reader) => {
+                                let mut limits = image::Limits::default();
+                                limits.max_alloc = Some(64 * 1024 * 1024);
+                                limits.max_image_width = Some(4096);
+                                limits.max_image_height = Some(4096);
+                                reader.limits(limits);
+                                match reader.decode().map(DynamicImage::into_rgba8) {
+                                    Ok(image) => {
+                                        return Some((
+                                            Self::Image(
+                                                widget::image::Handle::from_rgba(
+                                                    image.width(),
+                                                    image.height(),
+                                                    image.into_raw(),
+                                                ),
+                                                None,
                                             ),
-                                            None,
-                                        ),
-                                        file,
-                                    ));
+                                            file,
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        log::warn!("failed to decode {}: {}", path.display(), err);
+                                    }
                                 }
-                                Err(err) => {
-                                    log::warn!("failed to decode {}: {}", path.display(), err);
-                                }
-                            },
+                            }
                             Err(err) => {
                                 log::warn!("failed to read {}: {}", path.display(), err);
                             }
@@ -371,5 +432,48 @@ impl ItemThumbnail {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_bounds_long_utf8_lines_and_total_shaping() {
+        let data = format!("{}\n{}", "界".repeat(4_000), "à\n".repeat(1_000));
+        let preview = bounded_preview_text(data.as_bytes()).unwrap();
+        assert!(preview.starts_with('界'));
+        assert!(preview.contains("…\n"));
+        assert!(preview.len() <= TEXT_PREVIEW_SHAPED_BYTES);
+        assert!(preview.lines().count() <= TEXT_PREVIEW_LINES);
+        assert!(
+            preview
+                .lines()
+                .all(|line| line.len() <= TEXT_PREVIEW_LINE_BYTES)
+        );
+    }
+
+    #[test]
+    fn preview_discards_control_heavy_text() {
+        assert!(bounded_preview_text(b"a\0b").is_none());
+        assert!(bounded_preview_text(b"a\x1bb").is_none());
+        assert_eq!(
+            bounded_preview_text(b"a\tb\r\n").as_deref(),
+            Some("a\tb\r\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_preview_handler_times_out() {
+        let mut command = Command::new("sleep");
+        command.arg("10");
+        assert_eq!(
+            run_thumbnailer(command, Duration::from_millis(25))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut,
+        );
     }
 }

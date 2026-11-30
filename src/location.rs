@@ -1,13 +1,26 @@
 use std::path::{self, PathBuf};
 use std::time::Instant;
-use std::{fmt, fs};
+use std::{fmt, fs, io};
 
 use crate::config::{DesktopConfig, IconSizes};
 use crate::fl;
 use crate::item::{Item, folder_name, item_from_path};
 use crate::mounter::MOUNTERS;
-use crate::scan::{scan_desktop, scan_network, scan_path, scan_recents};
+use crate::scan::{scan_desktop, scan_network_checked, scan_path_checked, scan_recents};
 use crate::trash::{Trash, TrashExt};
+
+fn lexical_folder_name(path: &path::Path) -> (String, bool) {
+    match path.file_name() {
+        Some(_) if path == crate::home_dir() => (fl!("home"), true),
+        Some(name) => (
+            name.to_str()
+                .map(Item::display_name)
+                .unwrap_or_else(|| name.to_string_lossy().into_owned()),
+            false,
+        ),
+        None => (fl!("filesystem"), false),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct EditLocation {
@@ -29,7 +42,7 @@ impl EditLocation {
             };
             let completions = self.completions.as_ref()?;
             let completion = completions.get(selected)?;
-            Some(self.location.with_path(completion.1.clone()).normalize())
+            Some(self.location.with_path(completion.1.clone()))
         }
     }
 
@@ -84,6 +97,16 @@ pub enum Location {
     Trash,
 }
 
+#[derive(Clone, Debug)]
+pub struct ScannedLocation {
+    pub location: Location,
+    pub ancestors: Vec<(Location, String)>,
+    pub title: String,
+    pub parent: Option<Box<Item>>,
+    pub items: Vec<Item>,
+    pub error: Option<io::ErrorKind>,
+}
+
 impl std::fmt::Display for Location {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -103,41 +126,66 @@ impl std::fmt::Display for Location {
 
 impl Location {
     pub fn normalize(&self) -> Self {
-        if let Location::Network(uri, ..) = self {
-            if !uri.ends_with('/') {
-                let mut uri = uri.clone();
-                uri.push('/');
-                self.with_uri(uri)
-            } else {
-                self.clone()
-            }
-        } else if let Some(mut path) = self.path_opt().cloned() {
-            // Canonicalize path, if possible
-            if let Ok(canonical) = fs::canonicalize(&path) {
-                path = canonical;
-            }
-            // Add trailing slash if location is a directory
-            if path.is_dir() {
-                path.push("");
-            }
-            self.with_path(path)
+        if matches!(self, Location::Network(..)) {
+            self.normalize_uri()
         } else {
-            self.clone()
+            self.normalize_with_kind().0
         }
     }
 
+    pub(crate) fn normalize_with_kind(&self) -> (Self, Option<bool>) {
+        if matches!(self, Location::Network(..)) {
+            return (
+                self.normalize_uri(),
+                self.path_opt().map(|path| path.is_dir()),
+            );
+        }
+        let Some(path) = self.path_opt() else {
+            return (self.clone(), None);
+        };
+        let mut path = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let is_dir = path.is_dir();
+        if is_dir {
+            path.push("");
+        }
+        (self.with_path(path), Some(is_dir))
+    }
+
+    pub(crate) fn normalize_uri(&self) -> Self {
+        if let Location::Network(uri, ..) = self
+            && !uri.ends_with('/')
+        {
+            return self.with_uri(format!("{uri}/"));
+        }
+        self.clone()
+    }
+
     pub fn ancestors(&self) -> Vec<(Self, String)> {
+        self.ancestors_with(lexical_folder_name)
+    }
+
+    fn ancestors_with(
+        &self,
+        name_for: impl Fn(&path::Path) -> (String, bool),
+    ) -> Vec<(Self, String)> {
         self.path_opt().map_or_else(Default::default, |path| {
             path.ancestors()
                 .scan(false, |found_home, ancestor| {
                     (!*found_home).then(|| {
-                        let (name, is_home) = folder_name(ancestor);
+                        let (name, is_home) = name_for(ancestor);
                         *found_home = is_home;
                         (self.with_path(ancestor.to_path_buf()), name)
                     })
                 })
                 .collect()
         })
+    }
+
+    pub(crate) fn resolved_names(&self) -> (Vec<(Self, String)>, String) {
+        (
+            self.ancestors_with(|path| folder_name(path)),
+            self.title_with(|path| folder_name(path)),
+        )
     }
 
     pub const fn path_opt(&self) -> Option<&PathBuf> {
@@ -187,18 +235,73 @@ impl Location {
     }
 
     pub fn scan(&self, sizes: IconSizes) -> (Option<Box<Item>>, Vec<Item>) {
+        let (parent, items, _) = self.scan_checked(sizes);
+        (parent, items)
+    }
+
+    pub(crate) fn scan_for_tab(&self, sizes: IconSizes) -> ScannedLocation {
+        self.normalize().scan_normalized_for_tab(sizes)
+    }
+
+    pub(crate) fn scan_initial_path(&self, sizes: IconSizes, fallback: PathBuf) -> ScannedLocation {
+        let Self::Path(path) = self else {
+            return self.scan_for_tab(sizes);
+        };
+        match fs::canonicalize(path) {
+            Ok(mut path) => {
+                if path.is_dir() {
+                    path.push("");
+                }
+                Self::Path(path).scan_normalized_for_tab(sizes)
+            }
+            Err(error) => {
+                log::warn!(
+                    "initial chooser path could not be resolved: {}",
+                    error.kind()
+                );
+                Self::Path(fallback).scan_for_tab(sizes)
+            }
+        }
+    }
+
+    fn scan_normalized_for_tab(self, sizes: IconSizes) -> ScannedLocation {
+        let location = self;
+        let (parent, items, error) = location.scan_checked(sizes);
+        let (ancestors, title) = if error.is_none() {
+            location.resolved_names()
+        } else {
+            (location.ancestors(), location.title())
+        };
+        ScannedLocation {
+            location,
+            ancestors,
+            title,
+            parent,
+            items,
+            error,
+        }
+    }
+
+    fn scan_checked(
+        &self,
+        sizes: IconSizes,
+    ) -> (Option<Box<Item>>, Vec<Item>, Option<io::ErrorKind>) {
         let items = match self {
             Self::Desktop(path, display, desktop_config) => {
-                scan_desktop(path, display, *desktop_config, sizes)
+                Ok(scan_desktop(path, display, *desktop_config, sizes))
             }
-            Self::Path(path) => scan_path(path, sizes),
+            Self::Path(path) => scan_path_checked(path, sizes),
             Self::Search(..) => {
                 // Search is done incrementally
-                Vec::new()
+                Ok(Vec::new())
             }
-            Self::Trash => Trash::scan(sizes),
-            Self::Recents => scan_recents(sizes),
-            Self::Network(uri, _, _) => scan_network(uri, sizes),
+            Self::Trash => Ok(Trash::scan(sizes)),
+            Self::Recents => Ok(scan_recents(sizes)),
+            Self::Network(uri, _, _) => scan_network_checked(uri, sizes),
+        };
+        let items = match items {
+            Ok(items) => items,
+            Err(error) => return (None, Vec::new(), Some(error.kind())),
         };
         let parent_item_opt = match self.path_opt() {
             Some(path) => match item_from_path(path, sizes) {
@@ -211,22 +314,26 @@ impl Location {
             //TODO: support other locations?
             None => None,
         };
-        (parent_item_opt, items)
+        (parent_item_opt, items, None)
     }
 
     pub fn title(&self) -> String {
+        self.title_with(lexical_folder_name)
+    }
+
+    fn title_with(&self, name_for: impl Fn(&path::Path) -> (String, bool)) -> String {
         match self {
             Self::Desktop(path, _, _) => {
-                let (name, _) = folder_name(path);
+                let (name, _) = name_for(path);
                 name
             }
             Self::Path(path) => {
-                let (name, _) = folder_name(path);
+                let (name, _) = name_for(path);
                 name
             }
             Self::Search(location, term, ..) => {
                 let name = match location {
-                    SearchLocation::Path(path) => folder_name(path).0,
+                    SearchLocation::Path(path) => name_for(path).0,
                     SearchLocation::Trash => fl!("trash"),
                     SearchLocation::Recents => fl!("recents"),
                 };
@@ -257,6 +364,15 @@ impl Location {
                 }
             }
             _ => path,
+        }
+    }
+
+    pub(crate) fn search_scope(&self) -> Option<SearchLocation> {
+        match self {
+            Self::Search(scope, ..) => Some(scope.clone()),
+            Self::Recents => Some(SearchLocation::Recents),
+            Self::Trash => Some(SearchLocation::Trash),
+            other => other.path_opt().cloned().map(SearchLocation::Path),
         }
     }
 

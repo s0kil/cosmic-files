@@ -14,6 +14,10 @@ cargo build --release
 cargo run --release
 ```
 
+## Search and filter
+
+Press **Ctrl+F** to search filenames in the current folder and its subfolders. Use **Ctrl+I** or the **Filter** button to narrow the current listing while keeping its sort order. Escape restores the full listing. Navigating to another location clears the filter.
+
 ## Community and Contributing
 
 The COSMIC desktop environment is maintained by System76 for use in Pop!_OS. A list of all COSMIC projects can be found in the

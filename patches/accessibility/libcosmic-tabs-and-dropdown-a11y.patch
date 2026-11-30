@@ -1,0 +1,348 @@
+--- a/src/widget/segmented_button/widget.rs
++++ b/src/widget/segmented_button/widget.rs
+@@ -1158,6 +1158,8 @@
+         #[allow(clippy::default_trait_access)]
+         tree::State::new(LocalState {
+             menu_state: Default::default(),
++            #[cfg(feature = "a11y")]
++            a11y_tabs: SecondaryMap::new(),
+             paragraphs: SecondaryMap::new(),
+             text_hashes: SecondaryMap::new(),
+             buttons_visible: Default::default(),
+@@ -1215,6 +1217,17 @@
+         limits: &layout::Limits,
+     ) -> layout::Node {
+         let state = tree.state.downcast_mut::<LocalState>();
++        #[cfg(feature = "a11y")]
++        if !Self::VERTICAL && matches!(self.style, Style::TabBar) {
++            state
++                .a11y_tabs
++                .retain(|entity, _| self.model.items.contains_key(entity));
++            for entity in self.model.order.iter().copied() {
++                if !state.a11y_tabs.contains_key(entity) {
++                    let _ = state.a11y_tabs.insert(entity, widget::Id::unique());
++                }
++            }
++        }
+         let limits = limits.shrink(self.padding);
+         let size = self
+             .variant_layout(state, renderer, &limits)
+@@ -1237,6 +1250,39 @@
+         let my_bounds = layout.bounds();
+         let state = tree.state.downcast_mut::<LocalState>();
+ 
++        #[cfg(feature = "a11y")]
++        if !Self::VERTICAL
++            && matches!(self.style, Style::TabBar)
++            && let Event::A11y(target, request) = event
++            && matches!(
++                request.action,
++                iced_accessibility::accesskit::Action::Click
++                    | iced_accessibility::accesskit::Action::Focus
++            )
++        {
++            let entity = self.variant_bounds(state, my_bounds).find_map(|item| {
++                let ItemBounds::Button(entity, _) = item else {
++                    return None;
++                };
++                let id = state.a11y_tabs.get(entity)?;
++                (self.model.items[entity].enabled && iced_accessibility::IdEq::eq(target, id))
++                    .then_some(entity)
++            });
++            if let Some(entity) = entity {
++                state.set_focused();
++                state.focused_item = Item::Tab(entity);
++                state.focused_visible = true;
++                if request.action == iced_accessibility::accesskit::Action::Click
++                    && let Some(on_activate) = &self.on_activate
++                {
++                    shell.publish(on_activate(entity));
++                }
++                shell.request_redraw();
++                shell.capture_event();
++                return;
++            }
++        }
++
+         // The compositor dismissed our context menu popup: nothing else tells this state about it.
+         #[cfg(wayland_platform)]
+         if let iced::Event::PlatformSpecific(iced::event::PlatformSpecific::Wayland(
+@@ -1941,6 +1987,55 @@
+         }
+     }
+ 
++    #[cfg(feature = "a11y")]
++    fn a11y_nodes(
++        &self,
++        layout: Layout<'_>,
++        tree: &Tree,
++        _cursor: mouse::Cursor,
++    ) -> iced_accessibility::A11yTree {
++        use iced_accessibility::accesskit::{Action, Node, Rect, Role};
++        use iced_accessibility::{A11yNode, A11yTree};
++
++        if Self::VERTICAL || !matches!(self.style, Style::TabBar) {
++            return A11yTree::default();
++        }
++
++        let rect = |bounds: Rectangle| {
++            Rect::new(
++                f64::from(bounds.x),
++                f64::from(bounds.y),
++                f64::from(bounds.x + bounds.width),
++                f64::from(bounds.y + bounds.height),
++            )
++        };
++        let bounds = layout.bounds();
++        let state = tree.state.downcast_ref::<LocalState>();
++        let tabs = A11yTree::join(self.variant_bounds(state, bounds).filter_map(|item| {
++            let ItemBounds::Button(entity, bounds) = item else {
++                return None;
++            };
++            let name = self.model.text.get(entity)?;
++            let id = state.a11y_tabs.get(entity)?.clone();
++            let mut tab = Node::new(Role::Tab);
++            tab.set_bounds(rect(bounds));
++            tab.set_label(name.to_string());
++            tab.set_selected(self.model.is_active(entity));
++            if self.model.items[entity].enabled {
++                tab.add_action(Action::Focus);
++                if self.on_activate.is_some() {
++                    tab.add_action(Action::Click);
++                }
++            } else {
++                tab.set_disabled();
++            }
++            Some(A11yTree::leaf(tab, id))
++        }));
++        let mut list = Node::new(Role::TabList);
++        list.set_bounds(rect(bounds));
++        A11yTree::node_with_child_tree(A11yNode::new(list, self.id.0.clone()), tabs)
++    }
++
+     fn operate(
+         &mut self,
+         tree: &mut Tree,
+@@ -2736,6 +2831,9 @@
+ pub struct LocalState {
+     /// Menu state
+     pub(crate) menu_state: MenuBarState,
++    /// Stable IDs for tabs across view rebuilds.
++    #[cfg(feature = "a11y")]
++    a11y_tabs: SecondaryMap<Entity, widget::Id>,
+     /// Defines how many buttons to show at a time.
+     pub(super) buttons_visible: usize,
+     /// Button visibility offset, when collapsed.
+@@ -2887,6 +2985,8 @@
+     fn test_state(dragging: segmented_button::Entity, len: usize) -> LocalState {
+         let mut state = LocalState {
+             menu_state: MenuBarState::default(),
++            #[cfg(feature = "a11y")]
++            a11y_tabs: SecondaryMap::new(),
+             paragraphs: SecondaryMap::new(),
+             text_hashes: SecondaryMap::new(),
+             buttons_visible: 0,
+--- a/src/widget/dropdown/widget.rs
++++ b/src/widget/dropdown/widget.rs
+@@ -263,6 +263,60 @@
+         shell: &mut Shell<'_, Message>,
+         _viewport: &Rectangle,
+     ) {
++        #[cfg(feature = "a11y")]
++        if let Some(id) = &self.id {
++            use iced_accessibility::{IdEq, accesskit::Action};
++            let state = tree.state.downcast_mut::<State>();
++            let mut step = None;
++            match event {
++                Event::A11y(target, request) if IdEq::eq(target, id) => match request.action {
++                    Action::Focus => state.focused = true,
++                    Action::Click => {
++                        state.close_operation = state.is_open.load(Ordering::Relaxed);
++                        state.open_operation = !state.close_operation;
++                    }
++                    Action::Increment => step = Some(true),
++                    Action::Decrement => step = Some(false),
++                    _ => {}
++                },
++                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
++                    if state.focused && modifiers.is_empty() =>
++                {
++                    use keyboard::{Key, key::Named};
++                    match key {
++                        Key::Named(Named::ArrowDown) => step = Some(true),
++                        Key::Named(Named::ArrowUp) => step = Some(false),
++                        Key::Named(Named::Enter) => {
++                            state.close_operation = state.is_open.load(Ordering::Relaxed);
++                            state.open_operation = !state.close_operation;
++                        }
++                        _ => {}
++                    }
++                }
++                _ => {}
++            }
++            if let Some(forward) = step
++                && !self.selections.is_empty()
++            {
++                let last = self.selections.len() - 1;
++                let next = if forward {
++                    self.selected.map_or(0, |index| (index + 1).min(last))
++                } else {
++                    self.selected.map_or(last, |index| index.saturating_sub(1))
++                };
++                shell.publish((self.on_selected)(next));
++                state.close_operation |= state.is_open.load(Ordering::Relaxed);
++                shell.capture_event();
++            }
++            if state.open_operation
++                || state.close_operation
++                || matches!(event, Event::A11y(target, _) if IdEq::eq(target, id))
++            {
++                shell.request_redraw();
++                shell.capture_event();
++            }
++        }
++
+         update::<S, Message, AppMessage>(
+             event,
+             layout,
+@@ -324,18 +378,41 @@
+             tree.state.downcast_ref::<State>(),
+             viewport,
+         );
++        #[cfg(feature = "a11y")]
++        if self.id.is_some() && tree.state.downcast_ref::<State>().focused {
++            use iced_core::{Background, Border, Color, renderer::Renderer as _};
++            renderer.fill_quad(
++                renderer::Quad {
++                    bounds: layout.bounds(),
++                    border: Border {
++                        color: theme.cosmic().accent_color().into(),
++                        width: 2.0,
++                        radius: 5.0.into(),
++                    },
++                    ..Default::default()
++                },
++                Background::Color(Color::TRANSPARENT),
++            );
++        }
+     }
+ 
+     fn operate(
+         &mut self,
+-        _tree: &mut Tree,
+-        _layout: Layout<'_>,
++        tree: &mut Tree,
++        layout: Layout<'_>,
+         _renderer: &crate::Renderer,
+-        _operation: &mut dyn iced_core::widget::Operation,
++        operation: &mut dyn iced_core::widget::Operation,
+     ) {
+-        // TODO: double check operation handling
+-        // let state = tree.state.downcast_mut::<State>();
+-        // operation.custom(state, self.id.as_ref());
++        #[cfg(feature = "a11y")]
++        if let Some(id) = &self.id {
++            operation.focusable(
++                Some(id),
++                layout.bounds(),
++                tree.state.downcast_mut::<State>(),
++            );
++        }
++        #[cfg(not(feature = "a11y"))]
++        let _ = (tree, layout, operation);
+     }
+ 
+     fn overlay<'b>(
+@@ -371,16 +448,45 @@
+         )
+     }
+ 
+-    // #[cfg(feature = "a11y")]
+-    // /// get the a11y nodes for the widget
+-    // fn a11y_nodes(
+-    //     &self,
+-    //     layout: Layout<'_>,
+-    //     state: &Tree,
+-    //     p: mouse::Cursor,
+-    // ) -> iced_accessibility::A11yTree {
+-    //     // TODO
+-    // }
++    #[cfg(feature = "a11y")]
++    fn a11y_nodes(
++        &self,
++        layout: Layout<'_>,
++        state: &Tree,
++        _cursor: mouse::Cursor,
++    ) -> iced_accessibility::A11yTree {
++        use iced_accessibility::{
++            A11yTree,
++            accesskit::{Action, Node, Rect, Role},
++        };
++        let Some(id) = &self.id else {
++            return A11yTree::default();
++        };
++        let bounds = layout.bounds();
++        let mut node = Node::new(Role::ComboBox);
++        node.set_bounds(Rect::new(
++            f64::from(bounds.x),
++            f64::from(bounds.y),
++            f64::from(bounds.x + bounds.width),
++            f64::from(bounds.y + bounds.height),
++        ));
++        if let Some(value) = self.selected.and_then(|index| self.selections.get(index)) {
++            node.set_label(value.as_ref());
++            node.set_value(value.as_ref());
++        }
++        node.set_expanded(
++            state
++                .state
++                .downcast_ref::<State>()
++                .is_open
++                .load(Ordering::Relaxed),
++        );
++        node.add_action(Action::Focus);
++        node.add_action(Action::Click);
++        node.add_action(Action::Increment);
++        node.add_action(Action::Decrement);
++        A11yTree::leaf(node, id.clone())
++    }
+ }
+ 
+ impl<
+@@ -410,6 +516,8 @@
+     hashes: Vec<u64>,
+     selections: Vec<crate::Plain>,
+     popup_id: window::Id,
++    #[cfg(feature = "a11y")]
++    focused: bool,
+ }
+ 
+ impl State {
+@@ -429,10 +537,27 @@
+             popup_id: window::Id::unique(),
+             close_operation: false,
+             open_operation: false,
++            #[cfg(feature = "a11y")]
++            focused: false,
+         }
+     }
+ }
+ 
++#[cfg(feature = "a11y")]
++impl iced_core::widget::operation::Focusable for State {
++    fn is_focused(&self) -> bool {
++        self.focused
++    }
++
++    fn focus(&mut self) {
++        self.focused = true;
++    }
++
++    fn unfocus(&mut self) {
++        self.focused = false;
++    }
++}
++
+ impl Default for State {
+     fn default() -> Self {
+         Self::new()

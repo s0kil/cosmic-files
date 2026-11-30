@@ -1,0 +1,21 @@
+--- a/widget/src/sensor.rs
++++ b/widget/src/sensor.rs
+@@ -331,6 +331,18 @@
+         );
+     }
+ 
++    #[cfg(feature = "a11y")]
++    fn a11y_nodes(
++        &self,
++        layout: Layout<'_>,
++        tree: &Tree,
++        cursor: mouse::Cursor,
++    ) -> iced_accessibility::A11yTree {
++        self.content
++            .as_widget()
++            .a11y_nodes(layout, &tree.children[0], cursor)
++    }
++
+     fn mouse_interaction(
+         &self,
+         tree: &Tree,

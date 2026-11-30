@@ -79,11 +79,14 @@ use crate::operation::{
     SourceGuard, copy_unique_path,
 };
 use crate::saved_search::{
-    SavedSearch, SavedSearchEntry, SavedSearchId, SavedSearchStore, SearchPreferences,
+    FilePinIdentity, SavedSearch, SavedSearchEntry, SavedSearchId, SavedSearchRoot,
+    SavedSearchStore, SearchPreferences,
 };
 use crate::spawn_detached::spawn_detached;
-use crate::storage::{SidebarStorage, StorageRequests, reconcile_watcher, watcher_metadata_paths};
-use crate::tab::{self, HOVER_DURATION, HeadingOptions, SORT_OPTION_FALLBACK, Tab};
+use crate::storage::{
+    DirectoryIdentity, SidebarStorage, StorageRequests, reconcile_watcher, watcher_metadata_paths,
+};
+use crate::tab::{self, HOVER_DURATION, HeadingOptions, SORT_OPTION_FALLBACK, ScrollAnchor, Tab};
 use crate::trash::{Trash, TrashExt};
 use crate::workspace::{MAX_WORKSPACE_TABS, WorkspaceLocator, WorkspaceSnapshot, WorkspaceTab};
 use crate::zoom::{zoom_in_view, zoom_out_view, zoom_to_default};
@@ -347,6 +350,7 @@ pub enum NavMenuAction {
     RunContextAction(segmented_button::Entity, usize),
     RemoveFromSidebar(segmented_button::Entity),
     ChangeSidebarLabel(segmented_button::Entity),
+    ReselectFilePin(segmented_button::Entity),
     OpenSavedSearch(SavedSearchId),
     EditSavedSearch(SavedSearchId),
     RemoveSavedSearch(SavedSearchId),
@@ -368,6 +372,15 @@ pub enum Message {
     SaveSearch(Entity),
     SavedSearchList(Vec<SavedSearchEntry>),
     SavedSearchSaved(Result<Vec<SavedSearchEntry>, String>),
+    FilePinOpened(Favorite, Result<(), io::ErrorKind>),
+    FilePinReselected(u64, Favorite, DialogResult),
+    FilePinRebound(
+        Favorite,
+        PathBuf,
+        Result<Option<FilePinIdentity>, io::ErrorKind>,
+    ),
+    FilePinsMoved(Vec<(Favorite, PathBuf)>),
+    RemoveFilePin(Favorite),
     SavedSearchOpened(SavedSearch, Result<Location, String>),
     RestoreWorkspace,
     ClearWorkspace,
@@ -444,6 +457,7 @@ pub enum Message {
     OpenTerminal(Option<Entity>),
     OpenInNewTab(Option<Entity>),
     OpenInNewWindow(Option<Entity>),
+    OpenSelectedDirectories(Entity, Location, Vec<PathBuf>, bool),
     OpenItemLocation(Option<Entity>),
     OpenWithBrowse,
     OpenWithDialog(Option<Entity>),
@@ -467,6 +481,8 @@ pub enum Message {
     ClipboardCached(ClipboardCache),
     PendingCancel(u64),
     PendingCancelAll,
+    #[cfg(feature = "a11y")]
+    AnnounceOperations,
     PendingComplete(u64, OperationSelection),
     PendingDismiss,
     PendingError(u64, OperationError),
@@ -486,10 +502,12 @@ pub enum Message {
     SaveSortNames,
     ScrollTab(i16),
     SearchActivate,
+    SearchActivateWithFocus(Entity, Location, Option<widget::Id>),
     SearchClear,
     SearchInput(String),
     SearchSubmit,
-    SearchPreedit(bool),
+    SearchInputFocus(bool),
+    SearchPreedit(WindowId, bool),
     SetShowDetails(bool),
     SetShowRecents(bool),
     SetTypeToSearch(TypeToSearch),
@@ -636,7 +654,7 @@ pub enum DialogPage {
         items: Vec<TrashItem>,
     },
     ChangeSidebarLabel {
-        entity: Entity,
+        favorite: Favorite,
         label: String,
     },
     SavedSearch(SavedSearchEditor),
@@ -652,6 +670,7 @@ pub enum DialogPage {
         multiple: bool,
         apply_to_all: bool,
         conflict_count: usize,
+        can_replace: bool,
         tx: mpsc::Sender<ReplaceResult>,
     },
     SetExecutableAndLaunch {
@@ -661,6 +680,7 @@ pub enum DialogPage {
         path: PathBuf,
         entity: Entity,
     },
+    FilePinUnavailable(Favorite),
 }
 
 #[derive(Clone, Debug)]
@@ -780,8 +800,6 @@ impl DialogPages {
     }
 }
 
-pub struct FavoriteIndex(usize);
-
 pub struct MounterData(MounterKey, MounterItem);
 
 #[derive(Clone, Debug)]
@@ -832,7 +850,7 @@ impl Window {
 const MAX_CLOSED_TABS: usize = 20;
 const MIN_SPLIT_CONTENT_WIDTH: f32 = 620.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ClosedTabView {
     view: tab::View,
     sort: (HeadingOptions, bool),
@@ -840,6 +858,18 @@ struct ClosedTabView {
 }
 
 impl ClosedTabView {
+    fn from_tab(tab: &Tab) -> Self {
+        Self {
+            view: tab.config.view,
+            sort: (tab.sort_name, tab.sort_direction),
+            search: tab.search_status().map(|status| SearchPreferences {
+                order: status.order,
+                filter: status.filter,
+                traversal: status.traversal,
+            }),
+        }
+    }
+
     fn restore(self, tab: &mut Tab) {
         tab.config.view = self.view;
         (tab.sort_name, tab.sort_direction) = self.sort;
@@ -850,9 +880,13 @@ impl ClosedTabView {
     }
 }
 
+#[derive(Clone, Debug)]
 struct ClosedTab {
     location: Location,
     view: ClosedTabView,
+    directory_identity: Option<DirectoryIdentity>,
+    saved_root: Option<SavedSearchRoot>,
+    anchor: Option<ScrollAnchor>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -887,6 +921,7 @@ impl PanePair {
 enum PendingTabLocation {
     Workspace(WorkspaceTab),
     CommandLine(PathBuf),
+    Reopen(Box<ClosedTab>),
 }
 
 #[derive(Clone, Debug)]
@@ -894,25 +929,48 @@ pub struct ResolvedWorkspaceTab {
     location: Location,
     search: Option<SavedSearch>,
     selected_path: Option<PathBuf>,
+    scanned: Option<ScannedLocation>,
+    directory_identity: Option<DirectoryIdentity>,
 }
 
 impl ClosedTab {
-    fn from_tab(tab: &Tab) -> Option<Self> {
+    fn from_tab(tab: &Tab, saved_root: Option<SavedSearchRoot>) -> Option<Self> {
         if !matches!(tab.mode, tab::Mode::App) || matches!(tab.location, Location::Desktop(..)) {
             return None;
         }
         Some(Self {
             location: tab.location.clone(),
-            view: ClosedTabView {
-                view: tab.config.view,
-                sort: (tab.sort_name, tab.sort_direction),
-                search: tab.search_status().map(|status| SearchPreferences {
-                    order: status.order,
-                    filter: status.filter,
-                    traversal: status.traversal,
-                }),
-            },
+            view: ClosedTabView::from_tab(tab),
+            directory_identity: tab.directory_identity.clone(),
+            saved_root,
+            anchor: tab.capture_scroll_anchor(),
         })
+    }
+
+    fn placeholder(&self) -> Location {
+        match &self.location {
+            Location::Search(SearchLocation::Path(path), ..) => Location::Path(path.clone()),
+            Location::Search(SearchLocation::Recents, ..) => Location::Recents,
+            Location::Search(SearchLocation::Trash, ..) => Location::Trash,
+            location => location.clone(),
+        }
+    }
+
+    fn revalidate(&self) -> io::Result<Location> {
+        let Some(path) = self.location.path_opt() else {
+            return Ok(self.location.clone());
+        };
+        let resolved = if let Some(identity) = &self.directory_identity {
+            identity.revalidate()?
+        } else if let Some(root) = &self.saved_root {
+            root.revalidate()?
+        } else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        if resolved != *path {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(self.location.clone())
     }
 }
 
@@ -940,6 +998,316 @@ impl ClosedTabs {
 mod closed_tab_tests {
     use super::*;
 
+    fn app_for_tabs() -> App {
+        App::init(
+            Core::default(),
+            Flags {
+                config_handler: None,
+                config: Config::default(),
+                state_handler: None,
+                state: State::default(),
+                mode: Mode::App,
+                locations: Vec::new(),
+                uris: Vec::new(),
+                explicit_launch: true,
+            },
+        )
+        .0
+    }
+
+    async fn deliver_tab_results(app: &mut App, tasks: Task<Message>) {
+        use cosmic::iced::futures::StreamExt;
+
+        if let Some(mut actions) = task::into_stream(tasks) {
+            while let Some(action) = actions.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ (Message::TabRescan(..)
+                    | Message::WorkspaceTabResolved(..)
+                    | Message::FilePinOpened(..)
+                    | Message::FilePinsMoved(..)),
+                )) = action
+                {
+                    let _ = app.update(message);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn app_escape_cancels_its_search_preedit_before_leaving_search() {
+        let mut app = app_for_tabs();
+        let window = WindowId::unique();
+        app.core.set_main_window_id(Some(window));
+        let _ = app.search_set_active(Some("committed".into()));
+
+        let _ = app.update(Message::SearchPreedit(WindowId::unique(), true));
+        assert!(!app.search_composing);
+        let _ = app.update(Message::SearchInputFocus(false));
+        let _ = app.update(Message::SearchPreedit(window, true));
+        assert!(!app.search_composing);
+
+        let _ = app.update(Message::SearchInputFocus(true));
+        let _ = app.update(Message::SearchPreedit(window, true));
+        assert!(app.search_composing);
+        let _ = app.on_escape();
+        assert_eq!(app.search_get(), Some("committed"));
+        assert!(!app.search_composing);
+        let _ = app.on_escape();
+        assert!(app.search_get().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_placeholder_rejects_paste_new_items_and_drops() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("restored");
+        let usable = fixture.path().join("usable");
+        fs::create_dir(&path)?;
+        fs::create_dir(&usable)?;
+        let locator = SavedSearchRoot::capture(&path)?;
+        fs::rename(&path, fixture.path().join("original"))?;
+        fs::create_dir(&path)?;
+        let error = locator.revalidate().unwrap_err().kind();
+        let source = fixture.path().join("source.txt");
+        fs::write(&source, "source")?;
+
+        let mut app = app_for_tabs();
+        let (usable_tab, _) = app.open_tab_entity(
+            Location::Path(usable.clone()),
+            false,
+            None,
+            widget::Id::unique(),
+            None,
+            None,
+            false,
+        );
+        let workspace = WorkspaceSnapshot::new(
+            vec![WorkspaceTab {
+                locator: WorkspaceLocator::Folder(locator),
+                title: "Restored".into(),
+                view: tab::View::List,
+                sort: (HeadingOptions::Name, true),
+            }],
+            0,
+        )
+        .unwrap();
+        let restore = app.restore_workspace_snapshot(workspace);
+        let entity = app.tab_model.active();
+        app.clipboard_cache = ClipboardCache::Text(ClipboardPasteText {
+            data: "pasted text".into(),
+        });
+        let file_drop = ClipboardPaste {
+            paths: vec![source],
+            kind: ClipboardKind::Copy,
+        };
+        let try_writes = |app: &mut App| {
+            let _ = app.update(Message::Paste(None));
+            let _ = app.update(Message::NewItem(None, false));
+            let _ = app.update(Message::NewItem(None, true));
+            let _ = app.update(Message::DndDropTab(
+                entity,
+                Some(file_drop.clone()),
+                DndAction::Copy,
+            ));
+            let _ = app.update(Message::TabMessage(
+                Some(entity),
+                tab::Message::Drop(Some((Location::Path(path.clone()), file_drop.clone()))),
+            ));
+            assert!(app.pending_operations.is_empty());
+            assert!(app.dialog_pages.front().is_none());
+            assert!(fs::read_dir(&path).unwrap().next().is_none());
+        };
+        try_writes(&mut app);
+
+        deliver_tab_results(&mut app, restore).await;
+        assert_eq!(
+            app.tab_model.data::<Tab>(entity).unwrap().storage_error,
+            Some(error)
+        );
+        try_writes(&mut app);
+
+        let _ = app.update(Message::Paste(Some(usable_tab)));
+        assert_eq!(fs::read_dir(usable)?.count(), 1);
+        let _ = app.update(Message::TabMessage(Some(entity), tab::Message::Reload));
+        assert!(
+            app.tab_model
+                .data::<Tab>(entity)
+                .unwrap()
+                .storage_scans
+                .is_pending()
+        );
+        let _ = app.update(Message::TabDiscard(entity));
+        assert!(!app.pending_tab_locations.contains_key(&entity));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reopening_validates_the_folder_and_keeps_live_search_preferences() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("folder");
+        let original = fixture.path().join("original");
+        let file = path.join("budget.txt");
+        fs::create_dir(&path)?;
+        fs::write(&file, "original")?;
+
+        let mut app = app_for_tabs();
+        let (entity, load) = app.open_tab_entity(
+            Location::Path(path.clone()),
+            true,
+            None,
+            widget::Id::unique(),
+            None,
+            None,
+            false,
+        );
+        deliver_tab_results(&mut app, load).await;
+        let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+        assert!(tab.directory_identity.is_some());
+        tab.config.view = tab::View::Grid;
+        (tab.sort_name, tab.sort_direction) = (HeadingOptions::Size, false);
+        tab.select_paths(vec![file]);
+        assert_eq!(tab.selected_locations().len(), 1);
+        let _ = app.update(Message::TabClose(Some(entity)));
+
+        fs::rename(&path, &original)?;
+        let missing = app.update(Message::TabReopen);
+        let entity = app.tab_model.active();
+        assert!(app.pending_tab_locations.contains_key(&entity));
+        deliver_tab_results(&mut app, missing).await;
+        assert_cannot_browse(&app, entity);
+        fs::create_dir(&path)?;
+        let replaced = app.update(Message::TabMessage(Some(entity), tab::Message::Reload));
+        deliver_tab_results(&mut app, replaced).await;
+        assert_cannot_browse(&app, entity);
+
+        fs::remove_dir(&path)?;
+        fs::rename(&original, &path)?;
+        let available = app.update(Message::TabMessage(Some(entity), tab::Message::Reload));
+        deliver_tab_results(&mut app, available).await;
+        let tab = app.resolved_tab(entity).unwrap();
+        assert_eq!(tab.config.view, tab::View::Grid);
+        assert_eq!(
+            (tab.sort_name, tab.sort_direction),
+            (HeadingOptions::Size, false)
+        );
+        assert_eq!(tab.history, [tab.location.clone()]);
+        assert!(tab.selected_locations().is_empty());
+        assert_eq!(tab.items_opt().unwrap().len(), 1);
+
+        let _ = app.search_set(entity, Some("budget".into()), None);
+        let tab = app.tab_model.data_mut::<Tab>(entity).unwrap();
+        let preferences = SearchPreferences {
+            order: tab::SearchOrder::Modified,
+            traversal: tab::SearchTraversal::CurrentFolder,
+            ..SearchPreferences::default()
+        };
+        tab.restore_search_preferences(preferences);
+        let _ = app.update(Message::TabClose(Some(entity)));
+        let reopened_search = app.update(Message::TabReopen);
+        let entity = app.tab_model.active();
+        assert!(
+            app.tab_model
+                .data::<Tab>(entity)
+                .unwrap()
+                .search_status()
+                .is_none()
+        );
+        deliver_tab_results(&mut app, reopened_search).await;
+        let tab = app.resolved_tab(entity).unwrap();
+        assert!(
+            matches!(&tab.location, Location::Search(SearchLocation::Path(root), query, ..) if root == &path && query == "budget")
+        );
+        let status = tab.search_status().unwrap();
+        assert_eq!(status.traversal, preferences.traversal);
+        assert_eq!(status.order, preferences.order);
+        assert!(tab.selected_locations().is_empty());
+        assert_eq!(tab.history, [tab.location.clone()]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn assert_cannot_browse(app: &App, entity: Entity) {
+        assert!(app.resolved_tab(entity).is_none());
+        assert!(app.pending_tab_locations.contains_key(&entity));
+        let tab = app.tab_model.data::<Tab>(entity).unwrap();
+        assert_eq!(tab.storage_error, Some(io::ErrorKind::NotFound));
+        assert!(tab.items_opt().is_none());
+        assert!(tab.selected_locations().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn guarded_pin_follows_an_observed_move_and_requires_explicit_reselection()
+    -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let original = fixture.path().join("original.txt");
+        let moved = fixture.path().join("moved.txt");
+        let chosen = fixture.path().join("chosen.txt");
+        fs::write(&original, "original")?;
+        let mut app = app_for_tabs();
+        let (entity, load) = app.open_tab_entity(
+            Location::Path(fixture.path().to_path_buf()),
+            true,
+            None,
+            widget::Id::unique(),
+            None,
+            None,
+            false,
+        );
+        deliver_tab_results(&mut app, load).await;
+        app.tab_model
+            .data_mut::<Tab>(entity)
+            .unwrap()
+            .select_paths(vec![original.clone()]);
+        let _ = app.update(Message::AddToSidebar(Some(entity)));
+        let pin_at =
+            |app: &App, path: &Path| {
+                app.config.favorites.iter().find(|favorite|
+                matches!(favorite, Favorite::PinnedFile { path: pinned, identity: Some(_), .. }
+                    if Path::new(pinned) == path)
+            ).cloned().expect("verified file pin")
+            };
+        let original_pin = pin_at(&app, &original);
+
+        // A reported move for an unrelated replacement cannot move the reference.
+        fs::write(&moved, "unrelated")?;
+        let unrelated = app.update_favorites(&[(&original, &moved)]);
+        deliver_tab_results(&mut app, unrelated).await;
+        assert_eq!(pin_at(&app, &original), original_pin);
+        fs::remove_file(&moved)?;
+
+        fs::rename(&original, &moved)?;
+        let update = app.update_favorites(&[(&original, &moved)]);
+        deliver_tab_results(&mut app, update).await;
+        let pin = pin_at(&app, &moved);
+        let row = app
+            .nav_model
+            .iter()
+            .find(|&row| app.nav_model.data::<Favorite>(row) == Some(&pin))
+            .unwrap();
+        assert!(app.nav_model.data::<Location>(row).is_none());
+
+        fs::rename(&moved, fixture.path().join("retired.txt"))?;
+        fs::write(&moved, "replacement")?;
+        let open = app.on_nav_select(row);
+        deliver_tab_results(&mut app, open).await;
+        assert!(
+            matches!(app.dialog_pages.front(), Some(DialogPage::FilePinUnavailable(favorite)) if favorite == &pin)
+        );
+        let _ = app.update(Message::DialogCancel);
+
+        fs::write(&chosen, "chosen")?;
+        let identity = FilePinIdentity::capture(&chosen)?;
+        let _ = app.update(Message::FilePinRebound(pin, chosen.clone(), Ok(identity)));
+        let rebound = pin_at(&app, &chosen);
+        let _ = app.update(Message::RemoveFilePin(rebound.clone()));
+        assert!(!app.config.favorites.contains(&rebound));
+        assert_eq!(fs::read_to_string(chosen)?, "chosen");
+        assert_eq!(fs::read_to_string(moved)?, "replacement");
+        Ok(())
+    }
+
     #[test]
     fn selecting_a_third_tab_replaces_only_the_active_pane() {
         let mut tabs = segmented_button::SingleSelectModel::default();
@@ -958,6 +1326,67 @@ mod closed_tab_tests {
         assert_eq!(panes.other(right), None);
     }
 
+    #[tokio::test]
+    async fn split_view_pastes_in_the_active_pane_and_rejects_direct_drop_to_the_other()
+    -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let left_path = fixture.path().join("left");
+        let right_path = fixture.path().join("right");
+        fs::create_dir(&left_path)?;
+        fs::create_dir(&right_path)?;
+        let seed = left_path.join("seed.txt");
+        fs::write(&seed, "source")?;
+
+        let mut app = app_for_tabs();
+        let (left, _) = app.open_tab_entity(
+            Location::Path(left_path.clone()),
+            true,
+            None,
+            widget::Id::unique(),
+            None,
+            None,
+            false,
+        );
+        let (right, _) = app.open_tab_entity(
+            Location::Path(right_path.clone()),
+            false,
+            None,
+            widget::Id::unique(),
+            None,
+            None,
+            false,
+        );
+        app.split_panes = Some(PanePair { left, right });
+        let payload = ClipboardPaste {
+            paths: vec![seed],
+            kind: ClipboardKind::Copy,
+        };
+        let _ = app.update(Message::TabMessage(
+            Some(right),
+            tab::Message::Drop(Some((Location::Path(right_path.clone()), payload.clone()))),
+        ));
+        let _ = app.update(Message::DndDropTab(right, Some(payload), DndAction::Copy));
+        assert!(app.pending_operations.is_empty());
+        assert!(right_path.read_dir()?.next().is_none());
+
+        app.clipboard_cache = ClipboardCache::Text(ClipboardPasteText {
+            data: "left".into(),
+        });
+        let _ = app.update(Message::Paste(None));
+        assert_eq!(left_path.read_dir()?.count(), 2);
+        assert!(right_path.read_dir()?.next().is_none());
+        let _ = app.update(Message::FocusOtherPane);
+        assert_eq!(app.tab_model.active(), right);
+        app.clipboard_cache = ClipboardCache::Text(ClipboardPasteText {
+            data: "right".into(),
+        });
+        let _ = app.update(Message::Paste(None));
+        let pasted = right_path.read_dir()?.next().unwrap()?.path();
+        assert_eq!(fs::read_to_string(pasted)?, "right");
+        assert_eq!(left_path.read_dir()?.count(), 2);
+        Ok(())
+    }
+
     #[test]
     fn closed_tabs_reopen_latest_first_and_discard_oldest() {
         let mut stack = ClosedTabs::default();
@@ -970,6 +1399,9 @@ mod closed_tab_tests {
                     sort: (HeadingOptions::Name, true),
                     search: None,
                 },
+                directory_identity: None,
+                saved_root: None,
+                anchor: None,
             });
         }
 
@@ -1012,7 +1444,7 @@ mod closed_tab_tests {
         original.select_paths(vec![selected_path]);
         assert_eq!(original.selected_locations().len(), 1);
 
-        let snapshot = ClosedTab::from_tab(&original).expect("app tab is eligible");
+        let snapshot = ClosedTab::from_tab(&original, None).expect("app tab is eligible");
         let mut reopened = make_tab(snapshot.location);
         snapshot.view.restore(&mut reopened);
         assert_eq!(reopened.config.view, tab::View::Grid);
@@ -1026,10 +1458,85 @@ mod closed_tab_tests {
         assert!(!reopened.gallery);
 
         original.mode = tab::Mode::Desktop;
-        assert!(ClosedTab::from_tab(&original).is_none());
+        assert!(ClosedTab::from_tab(&original, None).is_none());
         original.mode = tab::Mode::Dialog(DialogKind::OpenFile);
-        assert!(ClosedTab::from_tab(&original).is_none());
+        assert!(ClosedTab::from_tab(&original, None).is_none());
         Ok(())
+    }
+}
+
+#[cfg(feature = "a11y")]
+enum OperationOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[cfg(feature = "a11y")]
+struct OperationAnnouncement {
+    id: widget::Id,
+    visible_text: String,
+    first: String,
+    completed: usize,
+    failed: usize,
+    cancelled: usize,
+}
+
+#[cfg(feature = "a11y")]
+impl OperationAnnouncement {
+    fn new() -> Self {
+        Self {
+            id: widget::Id::unique(),
+            visible_text: String::new(),
+            first: String::new(),
+            completed: 0,
+            failed: 0,
+            cancelled: 0,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.completed + self.failed + self.cancelled
+    }
+
+    fn queue(
+        &mut self,
+        outcome: OperationOutcome,
+        description: impl FnOnce() -> String,
+    ) -> Task<Message> {
+        let start = self.count() == 0;
+        match outcome {
+            OperationOutcome::Completed => self.completed += 1,
+            OperationOutcome::Failed => self.failed += 1,
+            OperationOutcome::Cancelled => self.cancelled += 1,
+        }
+        if !start {
+            return Task::none();
+        }
+        self.first = description();
+        // Clear the previous polite update first so repeating the same operation
+        // can still announce its next result.
+        self.visible_text.clear();
+        Task::perform(
+            async { tokio::time::sleep(Duration::from_millis(200)).await },
+            |_| cosmic::Action::App(Message::AnnounceOperations),
+        )
+    }
+
+    fn publish(&mut self) {
+        self.visible_text = if self.count() == 1 {
+            std::mem::take(&mut self.first)
+        } else {
+            fl!(
+                "operation-announcement-batch",
+                completed = self.completed,
+                failed = self.failed,
+                cancelled = self.cancelled
+            )
+        };
+        self.completed = 0;
+        self.failed = 0;
+        self.cancelled = 0;
     }
 }
 
@@ -1078,7 +1585,10 @@ pub struct App {
     progress_operations: BTreeSet<u64>,
     complete_operations: BTreeMap<u64, Operation>,
     failed_operations: BTreeMap<u64, (Operation, Controller, String)>,
+    #[cfg(feature = "a11y")]
+    operation_announcement: OperationAnnouncement,
     search_id: widget::Id,
+    search_focused: bool,
     search_composing: bool,
     size: Option<Size>,
     #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
@@ -1336,9 +1846,10 @@ impl App {
         }
     }
 
-    fn destination_selection_dialog(
+    fn path_selection_dialog(
         &mut self,
         paths: &[impl AsRef<Path>],
+        kind: DialogKind,
         on_result: impl Fn(u64, DialogResult) -> Message + 'static,
         title: impl Into<String>,
         accept_label: impl AsRef<str>,
@@ -1358,9 +1869,7 @@ impl App {
                 tasks.push(window::close(old_id));
             }
             let (mut dialog, dialog_task) = Dialog::new(
-                DialogSettings::new()
-                    .kind(DialogKind::OpenFolder)
-                    .path(destination),
+                DialogSettings::new().kind(kind).path(destination),
                 Message::FileDialogMessage,
                 move |result| on_result(id, result),
             );
@@ -1382,8 +1891,9 @@ impl App {
     }
 
     fn extract_to(&mut self, paths: &[impl AsRef<Path>]) -> Task<Message> {
-        self.destination_selection_dialog(
+        self.path_selection_dialog(
             paths,
+            DialogKind::OpenFolder,
             Message::ExtractToResult,
             fl!("extract-to-title"),
             fl!("extract-here"),
@@ -1391,8 +1901,9 @@ impl App {
     }
 
     fn move_to(&mut self, paths: &[impl AsRef<Path>]) -> Task<Message> {
-        self.destination_selection_dialog(
+        self.path_selection_dialog(
             paths,
+            DialogKind::OpenFolder,
             Message::MoveToResult,
             fl!("move-to-title"),
             fl!("move-to-button-label"),
@@ -1400,8 +1911,9 @@ impl App {
     }
 
     fn copy_to(&mut self, paths: &[impl AsRef<Path>]) -> Task<Message> {
-        self.destination_selection_dialog(
+        self.path_selection_dialog(
             paths,
+            DialogKind::OpenFolder,
             Message::CopyToResult,
             fl!("copy-to-title"),
             fl!("copy-to-button-label"),
@@ -1579,6 +2091,14 @@ impl App {
         })
     }
 
+    fn resolved_tab(&self, entity: Entity) -> Option<&Tab> {
+        self.tab_model.data::<Tab>(entity).filter(|tab| {
+            !self.pending_tab_locations.contains_key(&entity)
+                && tab.storage_error.is_none()
+                && !tab.has_unavailable_path_search()
+        })
+    }
+
     fn restore_workspace_snapshot(&mut self, snapshot: WorkspaceSnapshot) -> Task<Message> {
         if !matches!(self.mode, Mode::App) || !snapshot.supported() {
             return Task::none();
@@ -1647,6 +2167,7 @@ impl App {
         }
         tab.storage_error = None;
         let location = tab.location.clone();
+        let icon_sizes = tab.config.icon_sizes;
         let request = tab.storage_scans.start();
         let id = request.id();
         Task::future(async move {
@@ -1654,9 +2175,30 @@ impl App {
                 .run(&location, "startup-target", move || {
                     let mut search = None;
                     let mut selected_path = None;
+                    let mut scanned = None;
+                    let mut directory_identity = None;
                     let location = match pending {
                         PendingTabLocation::Workspace(tab) => match tab.locator {
-                            WorkspaceLocator::Folder(root) => Location::Path(root.revalidate()?),
+                            WorkspaceLocator::Folder(root) => {
+                                let location = Location::Path(root.revalidate()?);
+                                let scan =
+                                    location.scan_for_tab(icon_sizes).with_directory_identity();
+                                if let Some(error) = scan.error {
+                                    return Err(error.into());
+                                }
+                                let observed = scan.parent.as_ref().and_then(|parent| {
+                                    SavedSearchRoot::from_metadata(
+                                        root.path(),
+                                        parent.metadata.path_entry_metadata()?,
+                                    )
+                                });
+                                if observed.as_ref() != Some(&root) {
+                                    return Err(io::ErrorKind::NotFound.into());
+                                }
+                                root.revalidate()?;
+                                scanned = Some(scan);
+                                location
+                            }
                             WorkspaceLocator::SavedSearch(id) => {
                                 let definition = SavedSearchStore::new()
                                     .and_then(|store| store.get(id))
@@ -1680,11 +2222,32 @@ impl App {
                                 Location::Path(path)
                             }
                         }
+                        PendingTabLocation::Reopen(closed) => {
+                            let location = closed.revalidate()?;
+                            if !matches!(location, Location::Search(..)) {
+                                let scan =
+                                    location.scan_for_tab(icon_sizes).with_directory_identity();
+                                if let Some(error) = scan.error {
+                                    return Err(error.into());
+                                }
+                                if closed.directory_identity.is_some()
+                                    && scan.directory_identity != closed.directory_identity
+                                {
+                                    return Err(io::ErrorKind::NotFound.into());
+                                }
+                                closed.revalidate()?;
+                                scanned = Some(scan);
+                            }
+                            directory_identity = closed.directory_identity;
+                            location
+                        }
                     };
                     Ok::<_, io::Error>(ResolvedWorkspaceTab {
                         location,
                         search,
                         selected_path,
+                        scanned,
+                        directory_identity,
                     })
                 })
                 .await;
@@ -1720,9 +2283,7 @@ impl App {
                         else {
                             continue;
                         };
-                        let Some(root) =
-                            crate::saved_search::SavedSearchRoot::from_metadata(path, metadata)
-                        else {
+                        let Some(root) = SavedSearchRoot::from_metadata(path, metadata) else {
                             continue;
                         };
                         WorkspaceLocator::Folder(root)
@@ -1907,6 +2468,39 @@ impl App {
         })
     }
 
+    fn open_file_pin(favorite: Favorite) -> Task<Message> {
+        let Favorite::PinnedFile {
+            path,
+            identity: Some(identity),
+            ..
+        } = &favorite
+        else {
+            return Task::none();
+        };
+        let path = PathBuf::from(path);
+        let identity = identity.clone();
+        Task::future(async move {
+            let result = tokio::task::spawn_blocking(move || identity.revalidate(&path))
+                .await
+                .map_err(|_| io::ErrorKind::Other)
+                .and_then(|result| result.map_err(|error| error.kind()));
+            cosmic::action::app(Message::FilePinOpened(favorite, result))
+        })
+    }
+
+    fn select_file_for_pin(&mut self, favorite: Favorite) -> Task<Message> {
+        let Some(path) = favorite.path_opt() else {
+            return Task::none();
+        };
+        self.path_selection_dialog(
+            &[path],
+            DialogKind::OpenFile,
+            move |id, result| Message::FilePinReselected(id, favorite.clone(), result),
+            fl!("file-pin-reselect"),
+            fl!("file-pin-choose"),
+        )
+    }
+
     fn saved_search_error(&mut self, text: String, id: Option<SavedSearchId>) -> Task<Message> {
         let mut toast = widget::toaster::Toast::new(text);
         if let Some(id) = id {
@@ -1941,9 +2535,14 @@ impl App {
             && matches!(self.mode, Mode::App)
             && !last_tab
             && !self.pending_tab_locations.contains_key(&entity)
-            && let Some(closed_tab) = ClosedTab::from_tab(tab)
         {
-            self.closed_tabs.push(closed_tab);
+            let saved_root = tab
+                .saved_search_id
+                .and_then(|id| self.saved_search(id))
+                .map(|search| search.root.clone());
+            if let Some(closed_tab) = ClosedTab::from_tab(tab, saved_root) {
+                self.closed_tabs.push(closed_tab);
+            }
         }
 
         let other_pane = self.split_panes.and_then(|panes| panes.other(entity));
@@ -2019,11 +2618,11 @@ impl App {
             return Task::none();
         };
         let Some((destination, destination_guard)) =
-            self.tab_model.data::<Tab>(destination).and_then(|tab| {
+            self.resolved_tab(destination).and_then(|tab| {
                 let Location::Path(path) = &tab.location else {
                     return None;
                 };
-                if tab.storage_error.is_some() || tab.items_opt().is_none() {
+                if tab.items_opt().is_none() {
                     return None;
                 }
                 let ItemMetadata::Path { metadata, .. } = &tab.parent_item_opt.as_ref()?.metadata
@@ -2232,6 +2831,21 @@ impl App {
             op_sel.selected.extend(op_sel_pending.selected);
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
                 let cancelled = controller.is_cancelled();
+                #[cfg(feature = "a11y")]
+                commands.push(if cancelled {
+                    self.operation_announcement
+                        .queue(OperationOutcome::Cancelled, || {
+                            fl!("operation-announcement-cancelled")
+                        })
+                } else {
+                    self.operation_announcement
+                        .queue(OperationOutcome::Completed, || match &op {
+                            Operation::Copy { .. } | Operation::Move { .. } => {
+                                fl!("operation-announcement-finished")
+                            }
+                            _ => op.completed_text(),
+                        })
+                });
                 match &op {
                     Operation::Delete { paths } => {
                         updated_paths.extend(paths.iter().cloned());
@@ -2282,11 +2896,9 @@ impl App {
 
                 // If a favorite for a path has been renamed or moved, update it.
                 if !cancelled && let Operation::Rename { ref from, ref to } = op {
-                    if self.update_favorites([(from, to)].as_slice()) {
-                        commands.push(self.update_config());
-                    }
-                } else if self.update_favorites(&op_sel_pending.moved) {
-                    commands.push(self.update_config());
+                    commands.push(self.update_favorites(&[(from, to)]));
+                } else {
+                    commands.push(self.update_favorites(&op_sel_pending.moved));
                 }
 
                 if matches!(op, Operation::RemoveFromRecents { .. }) {
@@ -2297,6 +2909,11 @@ impl App {
                     self.complete_operations.insert(id, op);
                 } else {
                     self.progress_operations.remove(&id);
+                    commands.push(
+                        self.toasts
+                            .push(widget::toaster::Toast::new(fl!("cancelled")))
+                            .map(cosmic::Action::App),
+                    );
                 }
             }
         }
@@ -2326,10 +2943,24 @@ impl App {
     fn handle_operation_errors(&mut self, errors: Vec<(u64, OperationError)>) -> Task<Message> {
         let mut tasks = Vec::new();
         let mut failed = Vec::new();
-        let mut trashed = FxHashSet::default();
+        let mut updated_paths = FxHashSet::default();
+        let mut updated_trash = false;
+        let mut op_sel = OperationSelection::default();
         for (id, err) in errors.into_iter() {
+            if !err.selection.selected.is_empty() {
+                updated_paths.extend(err.selection.selected.iter().cloned());
+                op_sel.ignored.extend(err.selection.ignored.iter().cloned());
+                op_sel
+                    .selected
+                    .extend(err.selection.selected.iter().cloned());
+            }
+            for (from, to) in &err.selection.moved {
+                updated_paths.extend([from.clone(), to.clone()]);
+            }
+            tasks.push(self.update_favorites(&err.selection.moved));
             if !err.trashed.is_empty() {
-                trashed.extend(err.trashed.iter().cloned());
+                updated_paths.extend(err.trashed.iter().cloned());
+                updated_trash = true;
                 let paths: Arc<[PathBuf]> = Arc::from(err.trashed.as_slice());
                 let description = Operation::Delete {
                     paths: err.trashed.clone(),
@@ -2347,21 +2978,41 @@ impl App {
                 );
             }
             if let Some((op, controller)) = self.pending_operations.remove(&id) {
-                // Only show dialog if not cancelled
-                if !controller.is_cancelled() {
-                    match err.kind {
-                        OperationErrorType::Generic(_) => failed.push(id),
-                        OperationErrorType::PasswordRequired => {
-                            tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
-                                id,
-                                password: String::new(),
-                            }));
-                        }
+                self.progress_operations.remove(&id);
+                if controller.is_cancelled() {
+                    #[cfg(feature = "a11y")]
+                    tasks.push(
+                        self.operation_announcement
+                            .queue(OperationOutcome::Cancelled, || {
+                                fl!("operation-announcement-cancelled")
+                            }),
+                    );
+                    tasks.push(
+                        self.toasts
+                            .push(widget::toaster::Toast::new(fl!("cancelled")))
+                            .map(cosmic::Action::App),
+                    );
+                    continue;
+                }
+                match err.kind {
+                    OperationErrorType::Generic(_) => {
+                        failed.push(id);
+                        #[cfg(feature = "a11y")]
+                        tasks.push(
+                            self.operation_announcement
+                                .queue(OperationOutcome::Failed, || {
+                                    fl!("operation-announcement-failed")
+                                }),
+                        );
+                    }
+                    OperationErrorType::PasswordRequired => {
+                        tasks.push(self.dialog_pages.push_back(DialogPage::ExtractPassword {
+                            id,
+                            password: String::new(),
+                        }));
                     }
                 }
 
-                // Remove from progress
-                self.progress_operations.remove(&id);
                 self.failed_operations
                     .insert(id, (op, controller, err.to_string()));
             }
@@ -2382,8 +3033,17 @@ impl App {
         {
             self.progress_operations.clear();
         }
-        if !trashed.is_empty() {
-            tasks.push(self.refresh_affected_searches(&trashed, true));
+        tasks.push(self.update_notification());
+        if !op_sel.selected.is_empty()
+            && self
+                .tab_model
+                .active_data::<Tab>()
+                .is_some_and(|tab| !matches!(tab.location, Location::Search(..)))
+        {
+            tasks.push(self.rescan_operation_selection(op_sel));
+        }
+        if !updated_paths.is_empty() {
+            tasks.push(self.refresh_affected_searches(&updated_paths, updated_trash));
         }
         Task::batch(tasks)
     }
@@ -2461,7 +3121,11 @@ impl App {
 
         Task::future(async move {
             let scan_location = location.clone();
-            let scan = move || scan_location.scan_for_tab(icon_sizes);
+            let scan = move || {
+                scan_location
+                    .scan_for_tab(icon_sizes)
+                    .with_directory_identity()
+            };
             let scanned = if active {
                 request.run(&location, "directory-scan", scan).await
             } else {
@@ -2554,41 +3218,54 @@ impl App {
         term_opt: Option<String>,
         mut selection_paths: Option<Vec<PathBuf>>,
     ) -> Task<Message> {
+        if self.pending_tab_locations.contains_key(&tab) {
+            return Task::none();
+        }
         let mut title_location_opt = None;
         if let Some(tab) = self.tab_model.data_mut::<Tab>(tab) {
             let is_search = tab.search_status().is_some();
-            let location = match term_opt {
-                Some(term) => tab.location.search_scope().map(|scope| {
-                    tab.remember_search_origin();
-                    Location::Search(scope, term, tab.config.show_hidden, Instant::now())
-                }),
-                None => tab.take_search_origin().map(|(origin, selected)| {
+            match term_opt {
+                Some(term) => {
+                    let Some(scope) = tab.location.search_scope() else {
+                        return Task::none();
+                    };
+                    tab.remember_search_origin(None);
+                    let location =
+                        Location::Search(scope, term, tab.config.show_hidden, Instant::now());
+                    tab.change_location(&location, None);
+                    if let Some(paths) = selection_paths.take() {
+                        tab.restore_search_selection(paths);
+                    }
+                    title_location_opt = Some((tab.title(), tab.location.clone(), !is_search));
+                }
+                None => {
+                    let Some(selected) = tab.leave_search() else {
+                        return Task::none();
+                    };
                     if selection_paths.is_none() && !selected.is_empty() {
                         selection_paths = Some(selected);
                     }
-                    origin
-                }),
-            };
-            if let Some(location) = location {
-                let entering_search = matches!(location, Location::Search(..));
-                tab.change_location(&location, None);
-                if entering_search && let Some(paths) = selection_paths.take() {
-                    tab.restore_search_selection(paths);
+                    title_location_opt = Some((tab.title(), tab.location.clone(), false));
                 }
-                title_location_opt = Some((
-                    tab.title(),
-                    tab.location.clone(),
-                    entering_search && !is_search,
-                ));
             }
         }
         if let Some((title, location, focus_search)) = title_location_opt {
             self.tab_model.text_set(tab, title);
+            let focus_search = focus_search && tab == self.tab_model.active();
+            if tab == self.tab_model.active() {
+                if focus_search {
+                    self.search_focused = true;
+                    self.search_composing = false;
+                } else if !matches!(location, Location::Search(..)) {
+                    self.search_focused = false;
+                    self.search_composing = false;
+                }
+            }
             return Task::batch([
                 self.update_title(),
                 self.update_watcher(),
                 self.rescan_tab(tab, location, selection_paths),
-                if focus_search && tab == self.tab_model.active() {
+                if focus_search {
                     widget::text_input::focus(self.search_id.clone())
                 } else {
                     Task::none()
@@ -2611,6 +3288,84 @@ impl App {
                     .into_iter()
                     .filter_map(Location::into_path_opt)
             })
+    }
+
+    fn open_selected_directories(
+        &mut self,
+        entity_opt: Option<Entity>,
+        window: bool,
+    ) -> Task<Message> {
+        let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+        let Some(tab) = self.tab_model.data::<Tab>(entity) else {
+            return Task::none();
+        };
+        let selected: Vec<_> = tab
+            .selected_items()
+            .filter_map(|item| Some((item.path_opt()?.clone(), item.metadata.directory_hint())))
+            .collect();
+        if selected.iter().all(|(_, hint)| hint.is_some()) {
+            return self.open_directory_paths(
+                selected
+                    .into_iter()
+                    .filter_map(|(path, hint)| (hint == Some(true)).then_some(path)),
+                window,
+            );
+        }
+        let location = tab.location.clone();
+        Task::perform(
+            async move {
+                let mut requests = StorageRequests::default();
+                let mut directories = Vec::new();
+                for (path, hint) in selected {
+                    let is_directory = if let Some(is_directory) = hint {
+                        is_directory
+                    } else {
+                        let target = Location::Path(path.clone());
+                        let probe = path.clone();
+                        requests
+                            .start()
+                            .run(&target, "open-directory-kind", move || probe.is_dir())
+                            .await
+                            == Some(true)
+                    };
+                    if is_directory {
+                        directories.push(path);
+                    }
+                }
+                (location, directories)
+            },
+            move |(location, directories)| {
+                cosmic::action::app(Message::OpenSelectedDirectories(
+                    entity,
+                    location,
+                    directories,
+                    window,
+                ))
+            },
+        )
+    }
+
+    fn open_directory_paths(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        window: bool,
+    ) -> Task<Message> {
+        if !window {
+            return Task::batch(
+                paths
+                    .into_iter()
+                    .map(|path| self.open_tab(Location::Path(path), false, None)),
+            );
+        }
+        match env::current_exe() {
+            Ok(exe) => paths.into_iter().for_each(|path| {
+                if let Err(err) = process::Command::new(&exe).arg(path).spawn() {
+                    log::error!("failed to execute {}: {}", exe.display(), err);
+                }
+            }),
+            Err(err) => log::error!("failed to get current executable path: {err}"),
+        }
+        Task::none()
     }
 
     fn set_cut(&mut self, entity_opt: Option<Entity>) {
@@ -2691,6 +3446,15 @@ impl App {
             .config
             .favorites
             .iter()
+            .filter(|favorite| {
+                !matches!(
+                    favorite,
+                    Favorite::PinnedFile {
+                        identity: Some(_),
+                        ..
+                    }
+                )
+            })
             .filter_map(|favorite| favorite.path_opt());
         let requests = self.sidebar_storage.update(paths, refresh);
         Task::batch(requests.into_iter().map(|(path, request)| {
@@ -2734,12 +3498,20 @@ impl App {
             });
         }
 
-        for (favorite_i, favorite) in self.config.favorites.iter().enumerate() {
+        for favorite in &self.config.favorites {
             if let Some(path) = favorite.path_opt() {
                 let name = favorite.display_name().unwrap_or_else(|| fl!("filesystem"));
-                let is_directory = self.sidebar_storage.is_directory(&path);
+                let guarded = matches!(
+                    favorite,
+                    Favorite::PinnedFile {
+                        identity: Some(_),
+                        ..
+                    }
+                );
+                let is_directory = !guarded && self.sidebar_storage.is_directory(&path);
                 nav_model = nav_model.insert(move |b| {
-                    b.text(name.clone())
+                    let b = b
+                        .text(name.clone())
                         .icon(
                             icon::icon(if is_directory {
                                 folder_icon_symbolic(&path, 16)
@@ -2748,37 +3520,23 @@ impl App {
                             })
                             .size(16),
                         )
-                        .data(match favorite {
+                        .data(favorite.clone());
+                    if guarded {
+                        b
+                    } else {
+                        b.data(match favorite {
                             Favorite::Network { uri, name, path } => {
                                 Location::Network(uri.clone(), name.clone(), Some(path.to_owned()))
                             }
                             _ => Location::Path(path.clone()),
                         })
-                        .data(FavoriteIndex(favorite_i))
+                    }
                 });
             }
         }
 
         for (i, entry) in self.saved_searches.iter().enumerate() {
-            let label = match entry {
-                SavedSearchEntry::Ready(search) => {
-                    let duplicates = self.saved_searches.iter().any(|entry| {
-                        matches!(entry, SavedSearchEntry::Ready(other)
-                            if other.id != search.id && other.label == search.label)
-                    });
-                    if duplicates {
-                        format!(
-                            "{} — {} · {}",
-                            search.label,
-                            search.query,
-                            search.root.path().display()
-                        )
-                    } else {
-                        search.label.clone()
-                    }
-                }
-                SavedSearchEntry::Unreadable(_) => fl!("saved-search-unreadable"),
-            };
+            let label = entry.sidebar_label(&self.saved_searches);
             nav_model = nav_model.insert(|b| {
                 let b = b
                     .text(label)
@@ -3317,67 +4075,89 @@ impl App {
         .into()
     }
 
-    // Update favorites based on renaming or moving dirs.
-    fn update_favorites(&mut self, path_changes: &[(impl AsRef<Path>, impl AsRef<Path>)]) -> bool {
-        let mut favorites_changed = false;
-        let favorites = self
+    fn edit_favorites(&mut self, edit: impl FnOnce(&mut Vec<Favorite>)) -> Task<Message> {
+        match self
             .config
-            .favorites
-            .iter()
-            .map(|favorite| {
-                match favorite {
-                    Favorite::Path(path) => {
-                        for (from, to) in path_changes.iter().map(|(f, t)| (f.as_ref(), t.as_ref()))
-                        {
-                            if path.starts_with(from)
-                                && let Ok(relative) = path.strip_prefix(from)
-                            {
-                                favorites_changed = true;
-                                return Favorite::from_path(to.join(relative));
-                            }
-                        }
-                    }
-                    Favorite::Named { path, name } => {
-                        for (from, to) in path_changes.iter().map(|(f, t)| (f.as_ref(), t.as_ref()))
-                        {
-                            if path.starts_with(from)
-                                && let Ok(relative) = path.strip_prefix(from)
-                            {
-                                favorites_changed = true;
-                                return Favorite::Named {
-                                    path: to.join(relative),
-                                    name: name.clone(),
-                                };
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                favorite.clone()
-            })
-            .collect();
-
-        if favorites_changed {
-            if let Some(config_handler) = &self.config_handler {
-                match self.config.set_favorites(config_handler, favorites) {
-                    Ok(updated) => {
-                        if updated {
-                            return true;
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("failed to update favorites after moving directories: {err:?}",);
-                    }
-                }
-            } else {
-                self.config.favorites = favorites;
-                log::warn!(
-                    "failed to update favorites after moving directories: no config handler",
-                );
+            .edit_favorites(self.config_handler.as_ref(), edit)
+        {
+            Ok(true) => self.update_config(),
+            Ok(false) => Task::none(),
+            Err(error) => {
+                log::warn!("could not edit sidebar favorites: {error}");
+                Task::none()
             }
         }
+    }
 
-        false
+    fn add_favorites(&mut self, new: impl IntoIterator<Item = Favorite>) -> Task<Message> {
+        self.edit_favorites(|favorites| {
+            for favorite in new {
+                if !favorites
+                    .iter()
+                    .any(|existing| existing.path_opt() == favorite.path_opt())
+                {
+                    favorites.push(favorite);
+                }
+            }
+        })
+    }
+
+    fn update_favorites(
+        &mut self,
+        path_changes: &[(impl AsRef<Path>, impl AsRef<Path>)],
+    ) -> Task<Message> {
+        if path_changes.is_empty() {
+            return Task::none();
+        }
+        let mut guarded = Vec::new();
+        let update_locations = self.edit_favorites(|favorites| {
+            for favorite in favorites {
+                let path = match favorite {
+                    Favorite::Path(path) | Favorite::Named { path, .. } => path.as_path(),
+                    Favorite::PinnedFile { path, .. } => Path::new(path),
+                    _ => continue,
+                };
+                let Some(target) = path_changes.iter().find_map(|(from, to)| {
+                    let relative = path.strip_prefix(from.as_ref()).ok()?;
+                    Some(if relative.as_os_str().is_empty() {
+                        to.as_ref().to_path_buf()
+                    } else {
+                        to.as_ref().join(relative)
+                    })
+                }) else {
+                    continue;
+                };
+                match favorite {
+                    Favorite::Path(_) => *favorite = Favorite::from_path(target),
+                    Favorite::Named { path, .. } => *path = target,
+                    Favorite::PinnedFile {
+                        path,
+                        identity: None,
+                        ..
+                    } => *path = target.into_os_string(),
+                    Favorite::PinnedFile {
+                        identity: Some(_), ..
+                    } => guarded.push((favorite.clone(), target)),
+                    _ => unreachable!("only path-based favorites can move"),
+                }
+            }
+        });
+        if guarded.is_empty() {
+            return update_locations;
+        }
+        let verify_items = Task::future(async move {
+            let moved = tokio::task::spawn_blocking(move || {
+                guarded.retain(|(favorite, target)| {
+                    matches!(favorite, Favorite::PinnedFile { identity: Some(identity), .. }
+                        if identity.revalidate(target).is_ok())
+                });
+                guarded
+            })
+            .await
+            .unwrap_or_default();
+            cosmic::action::app(Message::FilePinsMoved(moved))
+        });
+        Task::batch([update_locations, verify_items])
     }
 }
 
@@ -3505,7 +4285,10 @@ impl Application for App {
             progress_operations: BTreeSet::new(),
             complete_operations: BTreeMap::new(),
             failed_operations: BTreeMap::new(),
+            #[cfg(feature = "a11y")]
+            operation_announcement: OperationAnnouncement::new(),
             search_id: widget::Id::new("File Search"),
+            search_focused: false,
             search_composing: false,
             size: None,
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
@@ -3653,12 +4436,23 @@ impl Application for App {
                 ));
                 return actions;
             }
-            let favorite_index_opt = self.nav_model.data::<FavoriteIndex>(entity);
+            let favorite = self.nav_model.data::<Favorite>(entity);
+            let guarded = matches!(
+                favorite,
+                Some(Favorite::PinnedFile {
+                    identity: Some(_),
+                    ..
+                })
+            );
             let location_opt = self.nav_model.data::<Location>(entity);
 
-            let path_kind = location_opt
-                .and_then(Location::path_opt)
-                .map(|path| self.sidebar_storage.is_directory(path));
+            let path_kind = if guarded {
+                Some(false)
+            } else {
+                location_opt
+                    .and_then(Location::path_opt)
+                    .map(|path| self.sidebar_storage.is_directory(path))
+            };
 
             let mut items: Vec<widget::menu::Item<NavMenuAction, String>> = Vec::with_capacity(7);
 
@@ -3668,11 +4462,13 @@ impl Application for App {
                     None,
                     NavMenuAction::Open(entity),
                 ));
-                items.push(cosmic::widget::menu::Item::Button(
-                    fl!("menu-open-with"),
-                    None,
-                    NavMenuAction::OpenWith(entity),
-                ));
+                if !guarded {
+                    items.push(cosmic::widget::menu::Item::Button(
+                        fl!("menu-open-with"),
+                        None,
+                        NavMenuAction::OpenWith(entity),
+                    ));
+                }
             } else {
                 items.push(cosmic::widget::menu::Item::Button(
                     fl!("open-in-new-tab"),
@@ -3685,7 +4481,9 @@ impl Application for App {
                     NavMenuAction::OpenInNewWindow(entity),
                 ));
             }
-            if let Some(is_dir) = path_kind {
+            if let Some(is_dir) = path_kind
+                && !guarded
+            {
                 let selected_dir = usize::from(is_dir);
                 let action_items: Vec<_> = self
                     .config
@@ -3716,7 +4514,14 @@ impl Application for App {
                 ));
             }
             items.push(cosmic::widget::menu::Item::Divider);
-            if favorite_index_opt.is_some() {
+            if matches!(favorite, Some(Favorite::PinnedFile { .. })) {
+                items.push(widget::menu::Item::Button(
+                    fl!("file-pin-reselect"),
+                    None,
+                    NavMenuAction::ReselectFilePin(entity),
+                ));
+            }
+            if favorite.is_some() {
                 items.push(cosmic::widget::menu::Item::Button(
                     fl!("change-sidebar-label"),
                     None,
@@ -3737,7 +4542,7 @@ impl Application for App {
                 ));
             }
 
-            if matches!(location_opt, Some(Location::Trash)) && !Trash::is_empty() {
+            if matches!(location_opt, Some(Location::Trash)) && !self.trash_is_empty {
                 items.push(cosmic::widget::menu::Item::Button(
                     fl!("empty-trash"),
                     None,
@@ -3764,6 +4569,14 @@ impl Application for App {
         self.nav_model.activate(entity);
         if let Some(id) = self.nav_model.data::<SavedSearchId>(entity).copied() {
             return self.open_saved_search(id);
+        }
+        if let Some(
+            favorite @ Favorite::PinnedFile {
+                identity: Some(_), ..
+            },
+        ) = self.nav_model.data::<Favorite>(entity)
+        {
+            return Self::open_file_pin(favorite.clone());
         }
         if let Some(location) = self.nav_model.data::<Location>(entity) {
             let should_open = match location {
@@ -3902,6 +4715,7 @@ impl Application for App {
 
         if self.search_get().is_some() {
             if std::mem::take(&mut self.search_composing) {
+                self.search_focused = true;
                 return widget::text_input::focus(self.search_id.clone());
             }
             return self.search_set_active(None);
@@ -3983,16 +4797,13 @@ impl Application for App {
                     return Task::none();
                 }
                 let left = self.tab_model.active();
-                let Some(tab) = self.tab_model.data::<Tab>(left) else {
+                if self.tab_model.data::<Tab>(left).is_none() {
                     return Task::none();
-                };
-                let (location, view) = (!self.pending_tab_locations.contains_key(&left))
-                    .then(|| ClosedTab::from_tab(tab))
-                    .flatten()
-                    .map_or_else(
-                        || (Location::Path(home_dir()), None),
-                        |closed| (closed.location, Some(closed.view)),
-                    );
+                }
+                let (location, view) = self.resolved_tab(left).map_or_else(
+                    || (Location::Path(home_dir()), None),
+                    |tab| (tab.location.clone(), Some(ClosedTabView::from_tab(tab))),
+                );
                 let (right, task) = self.open_tab_entity(
                     location,
                     false,
@@ -4111,6 +4922,8 @@ impl Application for App {
                         location,
                         search,
                         selected_path,
+                        scanned,
+                        directory_identity,
                     } = match result {
                         Ok(target) => target,
                         Err(error) => {
@@ -4120,6 +4933,7 @@ impl Application for App {
                     };
                     let pending = self.pending_tab_locations.remove(&entity);
                     tab.change_location(&location, None);
+                    tab.directory_identity = directory_identity;
                     tab.history = vec![tab.location.clone()];
                     tab.history_i = 0;
                     if matches!(pending, Some(PendingTabLocation::Workspace(_))) {
@@ -4130,15 +4944,28 @@ impl Application for App {
                         tab.saved_search_id = Some(search.id);
                         tab.restore_search_preferences(search.preferences);
                     }
+                    if let Some(PendingTabLocation::Reopen(closed)) = pending {
+                        if let Location::Search(_, _, show_hidden, _) = &location {
+                            tab.config.show_hidden = *show_hidden;
+                        }
+                        closed.view.restore(tab);
+                        tab.restore_scroll_anchor(closed.anchor);
+                    }
                     let location = tab.location.clone();
+                    let scan_message = scanned.map(|scanned| {
+                        let id = tab.storage_scans.start().id();
+                        Message::TabRescan(entity, id, location.clone(), scanned, None)
+                    });
                     if self.tab_model.active() == entity {
                         self.activate_nav_model_location(&location);
                     }
-                    return Task::batch([
-                        self.update_title(),
-                        self.update_watcher(),
-                        self.rescan_tab(entity, location, selected_path.map(|path| vec![path])),
-                    ]);
+                    let reload = match scan_message {
+                        Some(message) => self.update(message),
+                        None => {
+                            self.rescan_tab(entity, location, selected_path.map(|path| vec![path]))
+                        }
+                    };
+                    return Task::batch([self.update_title(), self.update_watcher(), reload]);
                 }
             }
             Message::WorkspaceCloseReady(window_id, result) => {
@@ -4260,30 +5087,115 @@ impl Application for App {
                     }
                 }
             }
+            Message::FilePinOpened(favorite, result) => {
+                if !self
+                    .config
+                    .favorites
+                    .iter()
+                    .any(|candidate| candidate.same_file_pin(&favorite))
+                {
+                    return Task::none();
+                }
+                if result.is_ok()
+                    && let Some(path) = favorite.path_opt()
+                {
+                    return self.open_file(&[path]);
+                }
+                return self.push_dialog(DialogPage::FilePinUnavailable(favorite), None);
+            }
+            Message::FilePinReselected(id, favorite, result) => {
+                if id != self.destination_dialog_id {
+                    return Task::none();
+                }
+                let Some(dialog) = self.file_dialog_opt.take() else {
+                    return Task::none();
+                };
+                self.windows.remove(&dialog.window_id());
+                if let DialogResult::Open(paths) = result
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    return Task::future(async move {
+                        let chosen = path.clone();
+                        let identity =
+                            tokio::task::spawn_blocking(move || FilePinIdentity::capture(&chosen))
+                                .await
+                                .map_err(|_| io::ErrorKind::Other)
+                                .and_then(|result| result.map_err(|error| error.kind()));
+                        cosmic::action::app(Message::FilePinRebound(favorite, path, identity))
+                    });
+                }
+            }
+            Message::FilePinRebound(favorite, target, result) => {
+                let identity = match result {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        log::warn!("could not verify selected file pin: {error}");
+                        return self.push_dialog(DialogPage::FilePinUnavailable(favorite), None);
+                    }
+                };
+                return self.edit_favorites(|favorites| {
+                    if let Some(Favorite::PinnedFile {
+                        path,
+                        identity: previous,
+                        ..
+                    }) = favorites
+                        .iter_mut()
+                        .find(|candidate| candidate.same_file_pin(&favorite))
+                    {
+                        *path = target.into_os_string();
+                        *previous = identity;
+                    }
+                });
+            }
+            Message::FilePinsMoved(moved) => {
+                if moved.is_empty() {
+                    return Task::none();
+                }
+                return self.edit_favorites(|favorites| {
+                    for (expected, target) in moved {
+                        if let Some(Favorite::PinnedFile { path, .. }) = favorites
+                            .iter_mut()
+                            .find(|candidate| candidate.same_file_pin(&expected))
+                        {
+                            *path = target.into_os_string();
+                        }
+                    }
+                });
+            }
+            Message::RemoveFilePin(favorite) => {
+                let dismiss = self.update(Message::DialogCancel);
+                let remove = self.edit_favorites(|favorites| {
+                    favorites.retain(|candidate| !candidate.same_file_pin(&favorite));
+                });
+                return Task::batch([dismiss, remove]);
+            }
             Message::AddToSidebar(entity_opt) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
                 let Some(tab) = self.tab_model.data::<Tab>(entity) else {
                     return Task::none();
                 };
-                let mut favorites = self.config.favorites.clone();
-                for location in tab.selected_locations() {
-                    let favorite = match location {
-                        Location::Path(path) => Favorite::from_path(path),
-                        Location::Network(uri, name, Some(path)) => {
-                            Favorite::Network { uri, name, path }
+                let favorites = tab
+                    .selected_items()
+                    .filter_map(|item| match &item.location_opt {
+                        Some(Location::Path(path)) if !item.metadata.is_dir() => {
+                            let identity = item
+                                .metadata
+                                .path_entry_metadata()
+                                .and_then(|entry| FilePinIdentity::observe(path, entry));
+                            Some(Favorite::PinnedFile {
+                                path: path.clone().into_os_string(),
+                                name: None,
+                                identity,
+                            })
                         }
-                        _ => continue,
-                    };
-                    let favorite_path = favorite.path_opt();
-                    if !favorites.iter().any(|f| f.path_opt() == favorite_path) {
-                        favorites.push(favorite);
-                    }
-                }
-                if self.config.favorites == favorites {
-                    return Task::none();
-                }
-                config_set!(favorites, favorites);
-                return self.update_config();
+                        Some(Location::Path(path)) => Some(Favorite::from_path(path.clone())),
+                        Some(Location::Network(uri, name, Some(path))) => {
+                            Favorite::from_network_location(uri, name, path.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                return self.add_favorites(favorites);
             }
             Message::PinContainingFolder(entity_opt) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
@@ -4294,17 +5206,7 @@ impl Application for App {
                 else {
                     return Task::none();
                 };
-                let mut favorites = self.config.favorites.clone();
-                let parent = parent.to_path_buf();
-                if favorites
-                    .iter()
-                    .any(|favorite| favorite.path_opt().as_ref() == Some(&parent))
-                {
-                    return Task::none();
-                }
-                favorites.push(Favorite::from_path(parent));
-                config_set!(favorites, favorites);
-                return self.update_config();
+                return self.add_favorites([Favorite::from_path(parent.to_path_buf())]);
             }
             Message::AppTheme(app_theme) => {
                 config_set!(app_theme, app_theme);
@@ -4703,17 +5605,14 @@ impl Application for App {
                         DialogPage::DeleteTrash { items } => {
                             tasks.push(self.operation(Operation::DeleteTrash { items }));
                         }
-                        DialogPage::ChangeSidebarLabel { entity, label } => {
-                            if let Some(FavoriteIndex(favorite_i)) =
-                                self.nav_model.data::<FavoriteIndex>(entity)
-                            {
-                                let mut favorites = self.config.favorites.clone();
-                                if let Some(favorite) = favorites.get_mut(*favorite_i) {
-                                    *favorite = favorite.with_label(label.trim());
-                                    config_set!(favorites, favorites);
-                                    tasks.push(self.update_config());
+                        DialogPage::ChangeSidebarLabel { favorite, label } => {
+                            tasks.push(self.edit_favorites(|favorites| {
+                                if let Some(entry) =
+                                    favorites.iter_mut().find(|entry| **entry == favorite)
+                                {
+                                    *entry = entry.with_label(label.trim());
                                 }
-                            }
+                            }));
                         }
                         DialogPage::SavedSearch(editor) => {
                             if editor.valid() {
@@ -4732,15 +5631,17 @@ impl Application for App {
                         DialogPage::SetExecutableAndLaunch { path } => {
                             tasks.push(self.operation(Operation::SetExecutableAndLaunch { path }));
                         }
-                        DialogPage::FavoritePathError { entity, .. } => {
-                            if let Some(FavoriteIndex(favorite_i)) =
-                                self.nav_model.data::<FavoriteIndex>(entity)
+                        DialogPage::FavoritePathError { entity, path } => {
+                            if let Some(favorite) = self.nav_model.data::<Favorite>(entity).cloned()
+                                && favorite.path_opt().as_ref() == Some(&path)
                             {
-                                let mut favorites = self.config.favorites.clone();
-                                favorites.remove(*favorite_i);
-                                config_set!(favorites, favorites);
-                                tasks.push(self.update_config());
+                                tasks.push(self.edit_favorites(|favorites| {
+                                    favorites.retain(|entry| entry != &favorite)
+                                }));
                             }
+                        }
+                        DialogPage::FilePinUnavailable(favorite) => {
+                            tasks.push(self.select_file_for_pin(favorite));
                         }
                     }
                     return Task::batch(tasks);
@@ -5110,12 +6011,14 @@ impl Application for App {
             }
             Message::NewItem(entity_opt, dir) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
-                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
-                    && let Some(path) = tab.location.path_opt()
+                if let Some(parent) = self
+                    .resolved_tab(entity)
+                    .and_then(|tab| tab.location.path_opt())
+                    .cloned()
                 {
                     return Task::batch([
                         self.dialog_pages.push_back(DialogPage::NewItem {
-                            parent: path.clone(),
+                            parent,
                             name: String::new(),
                             dir,
                         }),
@@ -5185,7 +6088,7 @@ impl Application for App {
                 if let Some(terminal) = self.mime_app_cache.terminal() {
                     let mut paths = Box::from([]);
                     let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
-                    if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                    if let Some(tab) = self.resolved_tab(entity)
                         && let Some(path) = tab.location.path_opt()
                     {
                         if let Some(items) = tab.items_opt() {
@@ -5225,30 +6128,20 @@ impl Application for App {
                 }
             }
             Message::OpenInNewTab(entity_opt) => {
-                let selected_paths: Box<[_]> = self
-                    .selected_paths(entity_opt)
-                    .filter(|p| p.is_dir())
-                    .collect();
-                return Task::batch(
-                    selected_paths
-                        .into_iter()
-                        .map(|path| self.open_tab(Location::Path(path), false, None)),
-                );
+                return self.open_selected_directories(entity_opt, false);
             }
-            Message::OpenInNewWindow(entity_opt) => match env::current_exe() {
-                Ok(exe) => self
-                    .selected_paths(entity_opt)
-                    .filter(|p| p.is_dir())
-                    .for_each(|path| match process::Command::new(&exe).arg(path).spawn() {
-                        Ok(_child) => {}
-                        Err(err) => {
-                            log::error!("failed to execute {}: {}", exe.display(), err);
-                        }
-                    }),
-                Err(err) => {
-                    log::error!("failed to get current executable path: {err}");
+            Message::OpenInNewWindow(entity_opt) => {
+                return self.open_selected_directories(entity_opt, true);
+            }
+            Message::OpenSelectedDirectories(entity, location, paths, window) => {
+                if self
+                    .tab_model
+                    .data::<Tab>(entity)
+                    .is_some_and(|tab| tab.location == location)
+                {
+                    return self.open_directory_paths(paths, window);
                 }
-            },
+            }
             Message::OpenItemLocation(entity_opt) => {
                 let selected_paths: Box<[_]> = self.selected_paths(entity_opt).collect();
                 return Task::batch(selected_paths.into_iter().filter_map(|path| {
@@ -5337,7 +6230,7 @@ impl Application for App {
             }
             Message::Paste(entity_opt) => {
                 let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
-                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                if let Some(tab) = self.resolved_tab(entity)
                     && let Some(path) = tab.location.path_opt()
                 {
                     let to = path.clone();
@@ -5599,6 +6492,10 @@ impl Application for App {
                     self.progress_operations.remove(id);
                 }
             }
+            #[cfg(feature = "a11y")]
+            Message::AnnounceOperations => {
+                self.operation_announcement.publish();
+            }
             Message::PendingComplete(id, op_sel) => {
                 return self.handle_completed_operations(vec![(id, op_sel)]);
             }
@@ -5799,36 +6696,60 @@ impl Application for App {
                 ));
             }
             Message::SearchActivate => {
-                if self
-                    .pending_tab_locations
-                    .contains_key(&self.tab_model.active())
-                {
+                let entity = self.tab_model.active();
+                if self.pending_tab_locations.contains_key(&entity) {
                     return Task::none();
                 }
-                let mut tasks = vec![];
-
-                if self.search_get().is_none() {
-                    tasks.push(self.search_set_active(Some(String::new())));
-                } else {
-                    tasks.push(widget::text_input::focus(self.search_id.clone()));
-                };
-
-                return Task::batch(tasks);
+                if self.search_get().is_some() {
+                    self.search_focused = true;
+                    return widget::text_input::focus(self.search_id.clone());
+                }
+                if let Some(tab) = self.tab_model.data::<Tab>(entity) {
+                    let location = tab.location.clone();
+                    return tab::capture_search_focus().map(move |focused| {
+                        cosmic::action::app(Message::SearchActivateWithFocus(
+                            entity,
+                            location.clone(),
+                            focused,
+                        ))
+                    });
+                }
+            }
+            Message::SearchActivateWithFocus(entity, location, focused) => {
+                if entity == self.tab_model.active()
+                    && let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                    && tab.location == location
+                    && tab.search_status().is_none()
+                    && tab.location.search_scope().is_some()
+                {
+                    tab.remember_search_origin(focused);
+                    return self.search_set(entity, Some(String::new()), None);
+                }
             }
             Message::SearchClear => {
                 self.search_composing = false;
                 return self.search_set_active(None);
             }
             Message::SearchInput(input) => {
-                return self.search_set_active(Some(input));
+                let task = self.search_set_active(Some(input));
+                if let Some(tab) = self.tab_model.active_data::<Tab>() {
+                    tab.trace_search_input();
+                }
+                return task;
             }
             Message::SearchSubmit => {
                 if !self.search_composing {
                     return self.update(Message::TabMessage(None, tab::Message::SearchSubmit));
                 }
             }
-            Message::SearchPreedit(active) => {
-                self.search_composing = active && self.search_get().is_some();
+            Message::SearchInputFocus(focused) => {
+                self.search_focused = focused && self.search_get().is_some();
+            }
+            Message::SearchPreedit(window, active) => {
+                if self.core.main_window_id() == Some(window) {
+                    self.search_composing =
+                        active && self.search_focused && self.search_get().is_some();
+                }
             }
             Message::SetShowDetails(show_details) => {
                 config_set!(show_details, show_details);
@@ -5850,6 +6771,10 @@ impl Application for App {
                 let previous = self.tab_model.active();
                 if self.tab_model.data::<Tab>(entity).is_none() {
                     return Task::none();
+                }
+                if previous != entity {
+                    self.search_focused = false;
+                    self.search_composing = false;
                 }
                 if let Some(panes) = self.split_panes.as_mut() {
                     panes.activate(previous, entity);
@@ -5954,6 +6879,17 @@ impl Application for App {
                 {
                     return self.resolve_pending_tab_location(entity);
                 }
+                if matches!(
+                    tab_message,
+                    tab::Message::Drop(Some(_))
+                        | tab::Message::DndEnter(_)
+                        | tab::Message::DndHover(_)
+                        | tab::Message::EmptyTrash
+                        | tab::Message::ClearRecents
+                ) && self.resolved_tab(entity).is_none()
+                {
+                    return Task::none();
+                }
                 // The context menu opens on right-button release, so refresh paste availability now
                 let right_click = matches!(tab_message, tab::Message::RightClick(..));
 
@@ -5976,14 +6912,7 @@ impl Application for App {
                             self.set_show_context(true);
                         }
                         tab::Command::AddToSidebar(path) => {
-                            let mut favorites = self.config.favorites.clone();
-                            let favorite = Favorite::from_path(path);
-                            let favorite_path = favorite.path_opt();
-                            if !favorites.iter().any(|f| f.path_opt() == favorite_path) {
-                                favorites.push(favorite);
-                            }
-                            config_set!(favorites, favorites);
-                            commands.push(self.update_config());
+                            commands.push(self.add_favorites([Favorite::from_path(path)]));
                         }
                         tab::Command::AutoScroll(scroll_speed) => {
                             // converting an f32 to an i16 here by multiplying by 10 and casting to i16
@@ -6164,11 +7093,7 @@ impl Application for App {
             }
             Message::TabNew => {
                 let active = self.tab_model.active();
-                let location = match self
-                    .tab_model
-                    .data::<Tab>(active)
-                    .filter(|_| !self.pending_tab_locations.contains_key(&active))
-                {
+                let location = match self.resolved_tab(active) {
                     Some(tab) => tab.location.clone(),
                     None => Location::Path(home_dir()),
                 };
@@ -6178,24 +7103,31 @@ impl Application for App {
                 if !matches!(self.mode, Mode::App) {
                     return Task::none();
                 }
-                let Some(ClosedTab { location, view }) = self.closed_tabs.pop() else {
+                let Some(closed) = self.closed_tabs.pop() else {
                     return Task::none();
                 };
+                let title = closed.location.title();
                 let (entity, task) = self.open_tab_entity(
-                    location,
+                    closed.placeholder(),
                     true,
                     None,
                     widget::Id::unique(),
                     None,
-                    Some(view),
-                    false,
+                    Some(closed.view),
+                    true,
                 );
-                if let Some(tab) = self.tab_model.data::<Tab>(entity) {
-                    self.activate_nav_model_location(&tab.location.clone());
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                    tab.location_title = title;
                 }
+                self.pending_tab_locations
+                    .insert(entity, PendingTabLocation::Reopen(Box::new(closed)));
                 self.type_select_prefix.clear();
                 self.type_select_last_key = None;
-                return task;
+                return Task::batch([
+                    task,
+                    self.update_title(),
+                    self.resolve_pending_tab_location(entity),
+                ]);
             }
             Message::TabRescan(entity, id, requested_location, scanned, selection_paths) => {
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
@@ -6207,6 +7139,7 @@ impl Application for App {
                             parent,
                             items,
                             error,
+                            directory_identity,
                         } = scanned;
                         let location_changed = tab.location != location;
                         let title_changed = tab.location_title != title;
@@ -6215,6 +7148,9 @@ impl Application for App {
                         }
                         tab.apply_scan_location(location.clone(), ancestors, title);
                         tab.storage_error = error;
+                        if directory_identity.is_some() || location_changed || error.is_none() {
+                            tab.directory_identity = directory_identity;
+                        }
                         tab.parent_item_opt = parent;
                         tab.set_items(items);
                         let location_str = location.to_string();
@@ -6239,6 +7175,13 @@ impl Application for App {
                                 Some(entity),
                                 tab::Message::ScrollToFocused,
                             ))));
+                        }
+                        if let Some(id) = tab.take_search_return_focus()
+                            && self.tab_model.active() == entity
+                        {
+                            tasks.push(task::widget(
+                                iced::core::widget::operation::focusable::focus(id),
+                            ));
                         }
 
                         tasks.push(clipboard::read_data::<ClipboardPaste>().map(|p| {
@@ -6379,8 +7322,7 @@ impl Application for App {
                     // make the new window open at the same location as the currently active tab by
                     // passing respective command line arguments
                     let entity = self.tab_model.active();
-                    let active_tab_location =
-                        self.tab_model.data::<Tab>(entity).map(|tab| &tab.location);
+                    let active_tab_location = self.resolved_tab(entity).map(|tab| &tab.location);
                     match active_tab_location {
                         Some(
                             Location::Desktop(path, ..)
@@ -6483,6 +7425,9 @@ impl Application for App {
                 {
                     self.nav_dnd_hover = None;
                     let entity = self.tab_model.active();
+                    if self.pending_tab_locations.contains_key(&entity) {
+                        return Task::none();
+                    }
                     let title_opt = match self.tab_model.data_mut::<Tab>(entity) {
                         Some(tab) => {
                             tab.change_location(&location, None);
@@ -6520,7 +7465,7 @@ impl Application for App {
                 {
                     return Task::none();
                 }
-                if let Some((tab, data)) = self.tab_model.data::<Tab>(entity).zip(data) {
+                if let Some((tab, data)) = self.resolved_tab(entity).zip(data) {
                     let kind = match action {
                         DndAction::Move => ClipboardKind::Cut { is_dnd: true },
                         _ => ClipboardKind::Copy,
@@ -6618,6 +7563,14 @@ impl Application for App {
                         .push_dialog(DialogPage::EmptyTrash, Some(EMPTY_TRASH_BUTTON_ID.clone()));
                 }
                 NavMenuAction::Open(entity) => {
+                    if let Some(
+                        favorite @ Favorite::PinnedFile {
+                            identity: Some(_), ..
+                        },
+                    ) = self.nav_model.data::<Favorite>(entity)
+                    {
+                        return Self::open_file_pin(favorite.clone());
+                    }
                     if let Some(path) = self
                         .nav_model
                         .data::<Location>(entity)
@@ -6773,27 +7726,29 @@ impl Application for App {
                 }
 
                 NavMenuAction::RemoveFromSidebar(entity) => {
-                    if let Some(FavoriteIndex(favorite_i)) =
-                        self.nav_model.data::<FavoriteIndex>(entity)
-                    {
-                        let mut favorites = self.config.favorites.clone();
-                        favorites.remove(*favorite_i);
-                        config_set!(favorites, favorites);
-                        return self.update_config();
+                    if let Some(favorite) = self.nav_model.data::<Favorite>(entity).cloned() {
+                        return self.edit_favorites(|favorites| {
+                            favorites.retain(|entry| entry != &favorite)
+                        });
                     }
                 }
 
                 NavMenuAction::ChangeSidebarLabel(entity) => {
-                    if let Some(favorite) = self.nav_model.data::<FavoriteIndex>(entity).and_then(
-                        |FavoriteIndex(favorite_i)| self.config.favorites.get(*favorite_i),
-                    ) {
+                    if let Some(favorite) = self.nav_model.data::<Favorite>(entity).cloned() {
                         let label = favorite.display_name().unwrap_or_else(|| fl!("filesystem"));
                         return Task::batch([
                             self.dialog_pages
-                                .push_back(DialogPage::ChangeSidebarLabel { entity, label }),
+                                .push_back(DialogPage::ChangeSidebarLabel { favorite, label }),
                             widget::text_input::focus(self.dialog_text_input.clone()),
                             widget::text_input::select_all(self.dialog_text_input.clone()),
                         ]);
+                    }
+                }
+                NavMenuAction::ReselectFilePin(entity) => {
+                    if let Some(favorite @ Favorite::PinnedFile { .. }) =
+                        self.nav_model.data::<Favorite>(entity).cloned()
+                    {
+                        return self.select_file_for_pin(favorite);
                     }
                 }
             },
@@ -7727,8 +8682,8 @@ impl Application for App {
                         target = target
                     )))
             }
-            DialogPage::ChangeSidebarLabel { entity, label } => {
-                let entity = *entity;
+            DialogPage::ChangeSidebarLabel { favorite, label } => {
+                let favorite = favorite.clone();
                 let complete_maybe = if label.trim().is_empty() {
                     None
                 } else {
@@ -7751,7 +8706,7 @@ impl Application for App {
                                 .id(self.dialog_text_input.clone())
                                 .on_input(move |label| {
                                     Message::DialogUpdate(DialogPage::ChangeSidebarLabel {
-                                        entity,
+                                        favorite: favorite.clone(),
                                         label,
                                     })
                                 })
@@ -7894,12 +8849,17 @@ impl Application for App {
                 multiple,
                 apply_to_all,
                 conflict_count,
+                can_replace,
                 tx,
             } => {
                 let military_time = self.config.tab.military_time;
                 let dialog = widget::dialog()
                     .title(fl!("replace-title", filename = to.name.as_str()))
-                    .body(fl!("replace-warning-operation"))
+                    .body(if *can_replace {
+                        fl!("replace-warning-operation")
+                    } else {
+                        fl!("replace-warning-same-operation")
+                    })
                     .control(
                         to.replace_view(fl!("original-file"), military_time)
                             .map(|x| Message::TabMessage(None, x)),
@@ -7910,8 +8870,8 @@ impl Application for App {
                     )
                     .primary_action(
                         widget::button::suggested(fl!("replace"))
-                            .on_press(Message::ReplaceResult(ReplaceResult::Replace(
-                                *apply_to_all,
+                            .on_press_maybe(can_replace.then_some(Message::ReplaceResult(
+                                ReplaceResult::Replace(*apply_to_all),
                             )))
                             .id(REPLACE_BUTTON_ID.clone()),
                     );
@@ -7930,6 +8890,7 @@ impl Application for App {
                                         multiple: *multiple,
                                         apply_to_all,
                                         conflict_count: *conflict_count,
+                                        can_replace: *can_replace,
                                         tx: tx.clone(),
                                     })
                                 }),
@@ -7999,6 +8960,25 @@ impl Application for App {
                 )
                 .secondary_action(
                     widget::button::standard(fl!("keep")).on_press(Message::DialogCancel),
+                ),
+            DialogPage::FilePinUnavailable(favorite) => widget::dialog()
+                .title(fl!("file-pin-unavailable"))
+                .body(fl!(
+                    "file-pin-unavailable-description",
+                    path = favorite
+                        .path_opt()
+                        .map_or_else(String::new, |path| path.display().to_string())
+                ))
+                .primary_action(
+                    widget::button::suggested(fl!("file-pin-choose"))
+                        .on_press(Message::DialogComplete),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("keep")).on_press(Message::DialogCancel),
+                )
+                .control(
+                    widget::button::destructive(fl!("remove-from-sidebar"))
+                        .on_press(Message::RemoveFilePin(favorite.clone())),
                 ),
         };
         Some(dialog.into())
@@ -8143,6 +9123,8 @@ impl Application for App {
                         .id(self.search_id.clone())
                         .on_clear(Message::SearchClear)
                         .on_input(Message::SearchInput)
+                        .on_focus(Message::SearchInputFocus(true))
+                        .on_unfocus(Message::SearchInputFocus(false))
                         .on_submit(|_| Message::SearchSubmit)
                         .into(),
                 );
@@ -8198,6 +9180,8 @@ impl Application for App {
                         .id(self.search_id.clone())
                         .on_clear(Message::SearchClear)
                         .on_input(Message::SearchInput)
+                        .on_focus(Message::SearchInputFocus(true))
+                        .on_unfocus(Message::SearchInputFocus(false))
                         .on_submit(|_| Message::SearchSubmit),
                 )
                 .padding(space_xxs),
@@ -8281,11 +9265,8 @@ impl Application for App {
             );
             if let Some(destination) = panes.other(active) {
                 let can_transfer = self.selected_paths(Some(active)).next().is_some()
-                    && !self.pending_tab_locations.contains_key(&destination)
-                    && self.tab_model.data::<Tab>(destination).is_some_and(|tab| {
-                        tab.storage_error.is_none()
-                            && tab.items_opt().is_some()
-                            && matches!(tab.location, Location::Path(_))
+                    && self.resolved_tab(destination).is_some_and(|tab| {
+                        tab.items_opt().is_some() && matches!(tab.location, Location::Path(_))
                     });
                 let transfer = |move_files| {
                     can_transfer.then_some(Message::TransferToOtherPane {
@@ -8312,6 +9293,14 @@ impl Application for App {
             tab_column = tab_column.push(self.pane_contents(active));
         }
 
+        #[cfg(feature = "a11y")]
+        if app_mode {
+            let status = &self.operation_announcement;
+            tab_column = tab_column.push(
+                crate::mouse_area::MouseArea::new(widget::space::horizontal())
+                    .a11y_status(status.id.clone(), status.visible_text.clone()),
+            );
+        }
         // The toaster is added on top of an empty element to ensure that it does not override context menus
         tab_column = tab_column.push(widget::toaster(&self.toasts, widget::space::horizontal()));
 
@@ -8441,12 +9430,12 @@ impl Application for App {
                     event::Status::Captured => None,
                 },
                 Event::InputMethod(cosmic::iced::core::input_method::Event::Preedit(text, _)) => {
-                    Some(Message::SearchPreedit(!text.is_empty()))
+                    Some(Message::SearchPreedit(window_id, !text.is_empty()))
                 }
                 Event::InputMethod(
                     cosmic::iced::core::input_method::Event::Commit(_)
                     | cosmic::iced::core::input_method::Event::Closed,
-                ) => Some(Message::SearchPreedit(false)),
+                ) => Some(Message::SearchPreedit(window_id, false)),
                 Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
                     Some(Message::ModifiersChanged(window_id, modifiers))
                 }

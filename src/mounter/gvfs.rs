@@ -136,7 +136,10 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE,
             gio::Cancellable::NONE,
         )
-        .map(|info| info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE))
+        .map(|info| {
+            !info.has_attribute(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE)
+                || info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE)
+        })
         .unwrap_or_else(|err| {
             log::warn!("failed to get GIO filesystem info for {uri}: {err}");
             // Assume remote, so per-entry work is skipped rather than retried
@@ -165,33 +168,19 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             ItemMetadata::SimpleDir { entries: 0 }
         } else {
             let mtime = info.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED);
-            let is_dir = matches!(info.file_type(), gio::FileType::Directory);
+            let file_type = info.file_type();
+            let is_dir = file_type == gio::FileType::Directory;
+            let target_kind_known = matches!(
+                file_type,
+                gio::FileType::Directory | gio::FileType::Regular | gio::FileType::Special
+            );
             let size_opt = (!is_dir).then_some(info.size() as u64);
-            let mut children_opt = None;
-
-            // Counting children costs a directory listing per entry, which is far too
-            // expensive on a remote filesystem
-            if is_dir && !remote {
-                if let Some(path) = file.child(&name).path() {
-                    //TODO: calculate children in the background (and make it cancellable?)
-                    match std::fs::read_dir(&path) {
-                        Ok(entries) => {
-                            children_opt = Some(entries.count());
-                        }
-                        Err(err) => {
-                            log::warn!("failed to read directory {}: {}", path.display(), err);
-                            children_opt = Some(0);
-                        }
-                    }
-                } else {
-                    children_opt = Some(0);
-                }
-            }
             ItemMetadata::GvfsPath {
                 mtime,
                 size_opt,
-                children_opt,
+                children_opt: None,
                 is_dir,
+                target_kind_known,
             }
         };
 
@@ -240,7 +229,10 @@ fn network_scan(uri: &str, sizes: IconSizes) -> Result<Vec<Item>, String> {
             thumbnail_opt: Some(ItemThumbnail::NotImage),
             //TODO: scan directory size on gvfs mounts?
             dir_size: DirSize::NotDirectory,
-            state: ItemState::default(),
+            state: ItemState {
+                allow_automatic_preview: !remote,
+                ..ItemState::default()
+            },
         });
     }
     Ok(items)

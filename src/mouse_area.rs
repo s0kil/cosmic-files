@@ -1,8 +1,11 @@
 //! A container for capturing mouse events.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::tab::DOUBLE_CLICK_DURATION;
+use cosmic::iced::clipboard::dnd::{DndEvent, SourceEvent};
 use cosmic::iced::core::border::Border;
 use cosmic::iced::core::event::Event;
 use cosmic::iced::core::mouse::{self, click};
@@ -12,13 +15,29 @@ use cosmic::iced::core::{
     Clipboard, Color, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget, layout,
     overlay, touch,
 };
+use cosmic::iced::keyboard::{self, Modifiers};
 use cosmic::widget::Id;
 use cosmic::{Element, Renderer, Theme};
+
+pub(crate) type NativeDragRow = Rc<Cell<Option<usize>>>;
+type StartNativeDrag<'a> =
+    dyn Fn(usize, Modifiers, &mut dyn Clipboard, Rectangle, Vector) -> bool + 'a;
+
+struct NativeDrag<'a, Message> {
+    row: NativeDragRow,
+    generation: u64,
+    modifiers: Modifiers,
+    start: Box<StartNativeDrag<'a>>,
+    end: Message,
+}
 
 #[cfg(feature = "a11y")]
 enum AccessibleContent {
     Selection { id: Id, selected: bool },
     Status { id: Id, text: String },
+    Group { id: Id, label: String },
+    ColumnHeader { id: Id, ascending: Option<bool> },
+    Decorative,
 }
 
 /// Emit messages on mouse events.
@@ -33,6 +52,8 @@ pub struct MouseArea<'a, Message> {
     on_double_click: Option<Box<dyn OnMouseButton<'a, Message>>>,
     on_press: Option<Box<dyn OnMouseButton<'a, Message>>>,
     on_pointer_press: Option<Message>,
+    native_drag_row: Option<(NativeDragRow, usize)>,
+    native_drag: Option<NativeDrag<'a, Message>>,
     on_drag_end: Option<Box<dyn OnMouseButton<'a, Message>>>,
     on_release: Option<Box<dyn OnMouseButton<'a, Message>>>,
     on_resize: Option<Box<dyn OnResize<'a, Message>>>,
@@ -65,9 +86,50 @@ impl<'a, Message> MouseArea<'a, Message> {
         self
     }
 
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_group(mut self, id: Id, label: String) -> Self {
+        self.accessible = Some(AccessibleContent::Group { id, label });
+        self
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_decorative(mut self) -> Self {
+        self.accessible = Some(AccessibleContent::Decorative);
+        self
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn a11y_column_header(mut self, id: Id, ascending: Option<bool>) -> Self {
+        self.accessible = Some(AccessibleContent::ColumnHeader { id, ascending });
+        self
+    }
+
     /// Observe a pointer press before the child can capture it.
     pub fn on_pointer_press(mut self, message: Message) -> Self {
         self.on_pointer_press = Some(message);
+        self
+    }
+
+    pub(crate) fn native_drag_row(mut self, row: &NativeDragRow, index: usize) -> Self {
+        self.native_drag_row = Some((Rc::clone(row), index));
+        self
+    }
+
+    pub(crate) fn native_drag(
+        mut self,
+        row: NativeDragRow,
+        generation: u64,
+        modifiers: Modifiers,
+        start: impl Fn(usize, Modifiers, &mut dyn Clipboard, Rectangle, Vector) -> bool + 'a,
+        end: Message,
+    ) -> Self {
+        self.native_drag = Some(NativeDrag {
+            row,
+            generation,
+            modifiers,
+            start: Box::new(start),
+            end,
+        });
         self
     }
 
@@ -266,6 +328,70 @@ struct State {
     drag_initiated: Option<Point>,
     prev_click: Option<(mouse::Click, Instant)>,
     viewport: Option<Rectangle>,
+    native_press: Option<(Point, usize, u64, Modifiers)>,
+    native_modifiers: Option<Modifiers>,
+    native_dragging: bool,
+}
+
+impl<Message: Clone> NativeDrag<'_, Message> {
+    fn update(
+        &self,
+        state: &mut State,
+        event: &Event,
+        cursor: mouse::Cursor,
+        bounds: Rectangle,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let left_press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        );
+        match event {
+            _ if left_press => {
+                let modifiers = state.native_modifiers.unwrap_or(self.modifiers);
+                state.native_press = cursor
+                    .position()
+                    .zip(self.row.take())
+                    .map(|(point, index)| (point, index, self.generation, modifiers));
+            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.native_modifiers = Some(*modifiers);
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                state.native_press = None;
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if let Some((origin, index, generation, modifiers)) = state.native_press {
+                    if generation != self.generation {
+                        state.native_press = None;
+                    } else if cursor
+                        .position()
+                        .is_some_and(|position| position.distance(origin) > 8.0)
+                        && (self.start)(
+                            index,
+                            modifiers,
+                            clipboard,
+                            bounds,
+                            origin - bounds.position(),
+                        )
+                    {
+                        state.native_press = None;
+                        state.native_dragging = true;
+                        shell.capture_event();
+                    }
+                }
+            }
+            Event::Dnd(DndEvent::Source(SourceEvent::Cancelled | SourceEvent::Finished))
+                if state.native_dragging =>
+            {
+                state.native_dragging = false;
+                shell.publish(self.end.clone());
+                shell.capture_event();
+            }
+            _ => {}
+        }
+    }
 }
 
 impl State {
@@ -313,6 +439,70 @@ impl State {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_drag_requires_the_current_press_to_hit_a_row() {
+        let started = Cell::new(None);
+        let mut drag = NativeDrag {
+            row: NativeDragRow::default(),
+            generation: 4,
+            modifiers: Modifiers::empty(),
+            start: Box::new(|index, modifiers, _, _, _| {
+                started.set(Some((index, modifiers)));
+                true
+            }),
+            end: (),
+        };
+        let mut state = State::default();
+        let mut clipboard = cosmic::iced::core::clipboard::Null;
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 100.0));
+        let origin = Point::new(20.0, 20.0);
+        let mut dispatch = |drag: &NativeDrag<'_, ()>, event, point| {
+            let mut messages = Vec::new();
+            drag.update(
+                &mut state,
+                &event,
+                mouse::Cursor::Available(point),
+                bounds,
+                &mut clipboard,
+                &mut Shell::new(&mut messages),
+            );
+        };
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let near = Point::new(23.0, 20.0);
+        let far = Point::new(31.0, 20.0);
+        let motion = |position| Event::Mouse(mouse::Event::CursorMoved { position });
+        dispatch(
+            &drag,
+            Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::CTRL)),
+            origin,
+        );
+        // The row records the hit while dispatching the press. No app update or
+        // rebuilt view separates the press and these two motion events.
+        drag.row.set(Some(7));
+        dispatch(&drag, press.clone(), origin);
+        dispatch(&drag, motion(near), near);
+        assert_eq!(started.get(), None);
+        dispatch(&drag, motion(far), far);
+        assert_eq!(started.take(), Some((7, Modifiers::CTRL)));
+        dispatch(&drag, release, far);
+
+        dispatch(&drag, press.clone(), origin);
+        dispatch(&drag, motion(far), far);
+        assert_eq!(started.get(), None);
+
+        drag.row.set(Some(9));
+        dispatch(&drag, press, origin);
+        drag.generation += 1;
+        dispatch(&drag, motion(far), far);
+        assert_eq!(started.get(), None);
+    }
+}
+
 impl<'a, Message> MouseArea<'a, Message> {
     /// Creates a [`MouseArea`] with the given content.
     pub fn new(content: impl Into<Element<'a, Message>>) -> Self {
@@ -327,6 +517,8 @@ impl<'a, Message> MouseArea<'a, Message> {
             on_double_click: None,
             on_press: None,
             on_pointer_press: None,
+            native_drag_row: None,
+            native_drag: None,
             on_release: None,
             on_resize: None,
             on_right_press: None,
@@ -401,23 +593,24 @@ where
         tree: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        use iced_accessibility::accesskit::{Live, Node, Rect, Role};
-        use iced_accessibility::{A11yId, A11yTree, IdEq};
+        use iced_accessibility::accesskit::{Live, Node, Rect, Role, SortDirection};
+        use iced_accessibility::{A11yId, A11yNode, A11yTree, IdEq};
 
+        if matches!(self.accessible, Some(AccessibleContent::Decorative)) {
+            return A11yTree::default();
+        }
+        let bounds = || {
+            let bounds = layout.bounds();
+            Rect::new(
+                f64::from(bounds.x),
+                f64::from(bounds.y),
+                f64::from(bounds.x + bounds.width),
+                f64::from(bounds.y + bounds.height),
+            )
+        };
         if let Some(AccessibleContent::Status { id, text }) = &self.accessible {
-            let Rectangle {
-                x,
-                y,
-                width,
-                height,
-            } = layout.bounds();
             let mut node = Node::new(Role::Status);
-            node.set_bounds(Rect::new(
-                f64::from(x),
-                f64::from(y),
-                f64::from(x + width),
-                f64::from(y + height),
-            ));
+            node.set_bounds(bounds());
             node.set_label(text.clone());
             node.set_live(Live::Polite);
             node.set_live_atomic();
@@ -428,6 +621,12 @@ where
             .content
             .as_widget()
             .a11y_nodes(layout, &tree.children[0], cursor);
+        if let Some(AccessibleContent::Group { id, label }) = &self.accessible {
+            let mut node = Node::new(Role::Group);
+            node.set_bounds(bounds());
+            node.set_label(label.clone());
+            return A11yTree::node_with_child_tree(A11yNode::new(node, id.clone()), child);
+        }
         if let Some(AccessibleContent::Selection { id, selected }) = &self.accessible {
             let id = A11yId::from(id.clone());
             if let Some(row) = child
@@ -437,6 +636,24 @@ where
             {
                 row.node_mut().set_selected(*selected);
                 row.node_mut().clear_disabled();
+            }
+        }
+        if let Some(AccessibleContent::ColumnHeader { id, ascending }) = &self.accessible {
+            let id = A11yId::from(id.clone());
+            if let Some(heading) = child
+                .root_mut()
+                .iter_mut()
+                .find(|heading| IdEq::eq(heading.id(), &id))
+            {
+                let node = heading.node_mut();
+                node.set_role(Role::ColumnHeader);
+                if let Some(ascending) = ascending {
+                    node.set_sort_direction(if *ascending {
+                        SortDirection::Ascending
+                    } else {
+                        SortDirection::Descending
+                    });
+                }
             }
         }
         child
@@ -465,6 +682,23 @@ where
             return;
         }
 
+        let left_press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        );
+        if left_press {
+            if let Some(drag) = &self.native_drag {
+                drag.row.set(None);
+            }
+            if let Some((row, index)) = &self.native_drag_row
+                && cursor.position().is_some_and(|point| {
+                    layout.bounds().contains(point) && viewport.contains(point)
+                })
+            {
+                row.set(Some(*index));
+            }
+        }
+
         if let Some(message) = &self.on_pointer_press {
             let position = match event {
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => cursor.position(),
@@ -488,19 +722,16 @@ where
             viewport,
         );
 
+        let state = tree.state.downcast_mut::<State>();
+        if let Some(drag) = &self.native_drag {
+            drag.update(state, event, cursor, layout.bounds(), clipboard, shell);
+        }
+
         if shell.is_event_captured() {
             return;
         }
 
-        update(
-            self,
-            event,
-            layout,
-            cursor,
-            shell,
-            tree.state.downcast_mut::<State>(),
-            viewport,
-        );
+        update(self, event, layout, cursor, shell, state, viewport);
     }
 
     fn mouse_interaction(
@@ -511,6 +742,9 @@ where
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if tree.state.downcast_ref::<State>().native_dragging {
+            return mouse::Interaction::Grabbing;
+        }
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,

@@ -26,7 +26,15 @@ saved-search-folder-unavailable = The folder for “{ $name }” is unavailable.
 search-by-name-in = Filename search in { $location }
 search-folder-and-subfolders = Folder and subfolders
 search-current-folder-only = Current folder only
+search-options = Search options
+file-pane = Files in { $title }
+saved-search-collision-label = { $number }. { $label }
 search-traversal-limit = Search stays on this filesystem and skips folder symlinks.
+search-excluded-mounts =
+    { $count ->
+        [one] Skipped one nested mount.
+       *[other] Skipped { $count } nested mounts.
+    }
 search-relevance = Relevance
 search-name-order = Name (A–Z)
 search-modified-order = Modified (newest first)
@@ -95,6 +103,10 @@ operations-running-finished = {$running} {$running ->
   } running ({$percent}%), {$finished} finished...
 pause = Pause
 resume = Resume
+operation-announcement-cancelled = File operation canceled
+operation-announcement-failed = File operation failed
+operation-announcement-finished = File operation finished
+operation-announcement-batch = File operations finished. { $completed } completed, { $failed } failed, { $cancelled } canceled.
 
 # Dialogs
 
@@ -179,6 +191,7 @@ replace = Replace
 replace-title = "{$filename}" already exists in this location
 replace-warning = Do you want to replace it with the one you are saving? Replacing it will overwrite its content.
 replace-warning-operation = Do you want to replace it? Replacing it will overwrite its content.
+replace-warning-same-operation = This operation already placed an item here. Choose Skip or Keep Both to preserve it.
 original-file = Original file
 replace-with = Replace with
 apply-to-all = Apply to all
@@ -223,6 +236,11 @@ favorite-path-error-description =
     Would you like to remove it from the sidebar?
 remove = Remove
 keep = Keep
+file-pin-unavailable = Pinned file unavailable
+file-pin-unavailable-description =
+    The file at “{$path}” could not be verified. Choose the file again to update this pin.
+file-pin-choose = Choose File
+file-pin-reselect = Choose File for Pin…
 
 # Context Pages
 
@@ -385,6 +403,7 @@ type-to-search-select = Selects the first matching file or folder
 
 # Context menu
 add-to-sidebar = Add to sidebar
+pin-item = Pin item
 pin-item-location = Pin item location
 pin-item-locations = Pin item locations
 pin-containing-folder = Pin containing folder

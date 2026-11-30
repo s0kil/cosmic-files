@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -8,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, watch};
 
-use super::{SearchOutcome, walk_search_with_source};
+use super::{SearchOutcome, SearchProgress, walk_search_with_progress};
 use crate::config::IconSizes;
 use crate::dialog::DialogItemFilter;
 use crate::item::{Item, SearchItem, item_from_search_item};
@@ -135,7 +134,9 @@ pub struct SearchUpdate {
     pub(crate) source: SearchSource,
     pub(crate) rows: Vec<Arc<SearchRow>>,
     pub(crate) matched: usize,
+    pub(crate) excluded_mounts: usize,
     pub(crate) has_more: bool,
+    pub(crate) directory_identity: Option<crate::storage::DirectoryIdentity>,
 }
 
 impl std::fmt::Debug for SearchUpdate {
@@ -145,6 +146,7 @@ impl std::fmt::Debug for SearchUpdate {
             .field("phase", &self.phase)
             .field("source", &self.source)
             .field("matched", &self.matched)
+            .field("excluded_mounts", &self.excluded_mounts)
             .field("shown", &self.rows.len())
             .field("has_more", &self.has_more)
             .finish()
@@ -166,6 +168,7 @@ pub(crate) struct SearchRun {
     pub immediate: bool,
     pub force_direct: bool,
     pub sizes: IconSizes,
+    pub directory_identity: Option<crate::storage::DirectoryIdentity>,
     cancelled: Arc<AtomicBool>,
     scheduled: Instant,
 }
@@ -199,6 +202,7 @@ impl SearchRun {
             immediate: false,
             force_direct: false,
             sizes,
+            directory_identity: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             scheduled: Instant::now(),
         }
@@ -254,7 +258,9 @@ impl SearchRun {
                 source: SearchSource::Direct,
                 rows: Vec::new(),
                 matched: 0,
+                excluded_mounts: 0,
                 has_more: false,
+                directory_identity: None,
             })));
         }
     }
@@ -263,16 +269,23 @@ impl SearchRun {
         let mut page = Page::new(self.order, self.cursor.as_ref());
         let mut last_update = None::<Instant>;
         let running = || self.running() && !updates.is_closed();
-        let source = Cell::new(SearchSource::Direct);
-        let outcome = walk_search_with_source(
+        let progress = SearchProgress {
+            #[cfg(all(feature = "experimental-search-index", target_os = "linux"))]
+            allow_index: !self.force_direct,
+            track_directory_identity: true,
+            expected_directory_identity: self.directory_identity.clone(),
+            ..SearchProgress::default()
+        };
+        let outcome = walk_search_with_progress(
             &self.location,
             &self.term,
             self.show_hidden,
             self.traversal,
-            (!self.force_direct).then_some(&source),
+            &progress,
             running,
             |rank, item| {
-                if !self.filter.includes(&item, self.filter_at)
+                if !running()
+                    || !self.filter.includes(&item, self.filter_at)
                     || self
                         .dialog_filter
                         .as_ref()
@@ -280,10 +293,15 @@ impl SearchRun {
                 {
                     return running();
                 }
+                if !running() {
+                    return false;
+                }
                 page.push(rank, item);
                 if last_update.is_none_or(|sent| sent.elapsed() >= UPDATE_INTERVAL) {
                     page.prepare_batch(self.sizes, running);
-                    self.publish(updates, &page, SearchPhase::Scanning, source.get());
+                    if running() {
+                        self.publish(updates, &page, SearchPhase::Scanning, &progress);
+                    }
                     last_update = Some(Instant::now());
                 }
                 running()
@@ -292,11 +310,11 @@ impl SearchRun {
         // Apply the same per-batch preparation bound after enumeration.
         while running() && page.prepare_batch(self.sizes, running) {
             if running() {
-                self.publish(updates, &page, SearchPhase::Scanning, source.get());
+                self.publish(updates, &page, SearchPhase::Scanning, &progress);
             }
         }
         let outcome = if running() {
-            self.publish(updates, &page, outcome.into(), source.get());
+            self.publish(updates, &page, outcome.into(), &progress);
             outcome
         } else {
             SearchOutcome::Stopped
@@ -314,8 +332,9 @@ impl SearchRun {
         updates: &watch::Sender<Option<Arc<SearchUpdate>>>,
         page: &Page<'_>,
         phase: SearchPhase,
-        source: SearchSource,
+        progress: &SearchProgress,
     ) {
+        let source = progress.source.get();
         let rows: Vec<_> = page
             .rows
             .iter()
@@ -334,7 +353,9 @@ impl SearchRun {
             source,
             rows,
             matched: page.matched,
+            excluded_mounts: progress.excluded_mounts.get(),
             has_more: page.after_cursor > PAGE_SIZE,
+            directory_identity: progress.directory_identity.borrow().clone(),
         })));
     }
 }
@@ -445,7 +466,10 @@ mod tests {
 
         let fixture = tempfile::tempdir()?;
         let old = fixture.path().join("budget");
+        let stem = fixture.path().join("budget.ods");
         File::create(&old)?.set_times(FileTimes::new().set_modified(UNIX_EPOCH))?;
+        File::create(&stem)?
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(2_000)))?;
         for index in 0..PAGE_SIZE + 10 {
             let path = fixture
                 .path()
@@ -469,7 +493,8 @@ mod tests {
         assert_eq!(latest.phase, SearchPhase::Complete);
         assert_eq!(latest.rows.len(), PAGE_SIZE);
         assert_eq!(latest.rows[0].rank.path(), old);
-        assert_eq!(latest.matched, PAGE_SIZE + 11);
+        assert_eq!(latest.rows[1].rank.path(), stem);
+        assert_eq!(latest.matched, PAGE_SIZE + 12);
         assert!(latest.has_more);
         Ok(())
     }
@@ -531,5 +556,83 @@ mod tests {
                 .iter()
                 .all(|row| row.rank.path() != std::path::Path::new("budget"))
         );
+    }
+
+    #[test]
+    fn retention_and_cursor_follow_the_selected_order_without_arrival_order_gaps() {
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let metadata = fixture.path().metadata().unwrap();
+        let mut ranks: Vec<_> = (0..PAGE_SIZE + 5)
+            .map(|index| {
+                RankKey::new(
+                    PathBuf::from(format!("budget-{index:03}.ods")),
+                    MatchQuality::Prefix,
+                    Some(UNIX_EPOCH),
+                )
+            })
+            .collect();
+        let name_winner = PathBuf::from("a-budget.txt");
+        let modified_winner = PathBuf::from("z-budget.txt");
+        ranks.push(RankKey::new(
+            name_winner.clone(),
+            MatchQuality::AllTokens,
+            Some(UNIX_EPOCH),
+        ));
+        ranks.push(RankKey::new(
+            modified_winner.clone(),
+            MatchQuality::AllTokens,
+            Some(UNIX_EPOCH + Duration::from_secs(1)),
+        ));
+        let retain = |page: &mut Page<'_>, rank: &RankKey| {
+            page.push(
+                rank.clone(),
+                SearchItem::Path(rank.path().to_path_buf(), String::new(), metadata.clone()),
+            );
+        };
+
+        for (order, winner) in [
+            (SearchOrder::Relevance, PathBuf::from("budget-000.ods")),
+            (SearchOrder::Name, name_winner.clone()),
+            (SearchOrder::Modified, modified_winner.clone()),
+        ] {
+            let mut page = Page::new(order, None);
+            for rank in &ranks {
+                retain(&mut page, rank);
+            }
+            assert_eq!(page.rows[0].rank.path(), winner);
+            assert_eq!(page.rows.len(), PAGE_SIZE);
+            if order == SearchOrder::Relevance {
+                assert!(page.rows.iter().all(|row| {
+                    ![&name_winner, &modified_winner]
+                        .iter()
+                        .any(|winner| row.rank.path() == **winner)
+                }));
+            }
+
+            let mut reversed = Page::new(order, None);
+            let mut continuation = Page::new(order, Some(&page.rows.last().unwrap().rank));
+            for rank in ranks.iter().rev() {
+                retain(&mut reversed, rank);
+                retain(&mut continuation, rank);
+            }
+            assert!(
+                page.rows
+                    .iter()
+                    .zip(&reversed.rows)
+                    .all(|(a, b)| a.rank.path() == b.rank.path())
+            );
+            let mut expected = ranks.iter().collect::<Vec<_>>();
+            expected.sort_by(|a, b| a.compare(b, order));
+            let actual = page
+                .rows
+                .iter()
+                .chain(&continuation.rows)
+                .map(|row| row.rank.path())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual,
+                expected.iter().map(|row| row.path()).collect::<Vec<_>>()
+            );
+        }
     }
 }

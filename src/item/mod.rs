@@ -214,7 +214,10 @@ fn gvfs_dir_is_remote(dir: &Path) -> bool {
         gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE,
         gio::Cancellable::NONE,
     ) {
-        Ok(info) => info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE),
+        Ok(info) => {
+            !info.has_attribute(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE)
+                || info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE)
+        }
         Err(err) => {
             log::warn!(
                 "failed to get GIO filesystem info for {}: {}",
@@ -234,6 +237,27 @@ fn gvfs_dir_is_remote(dir: &Path) -> bool {
     remote
 }
 
+#[cfg(feature = "gvfs")]
+fn gvfs_provider_path<'a>(path: &'a Path, runtime: Option<&Path>) -> Option<&'a Path> {
+    let parent = path.parent()?;
+    if runtime.is_some_and(|runtime| {
+        parent
+            .strip_prefix(runtime)
+            .is_ok_and(|prefix| prefix == Path::new("gvfs"))
+    }) {
+        // A mounted provider is the first entry beneath the local FUSE bridge.
+        // Checking its parent would classify a remote mount as local.
+        Some(path)
+    } else {
+        Some(parent)
+    }
+}
+
+#[cfg(feature = "gvfs")]
+fn gvfs_entry_is_remote(path: &Path) -> bool {
+    gvfs_provider_path(path, dirs::runtime_dir().as_deref()).is_none_or(gvfs_dir_is_remote)
+}
+
 #[cfg(not(target_os = "windows"))]
 fn hidden_attribute(_metadata: &Metadata) -> bool {
     false
@@ -249,13 +273,28 @@ fn hidden_attribute(metadata: &Metadata) -> bool {
 
 #[cfg(feature = "gvfs")]
 pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconSizes) -> Item {
+    item_from_gvfs_info_for_scan(path, file_info, sizes, None)
+}
+
+#[cfg(feature = "gvfs")]
+pub(crate) fn item_from_gvfs_info_for_scan(
+    path: PathBuf,
+    file_info: gio::FileInfo,
+    sizes: IconSizes,
+    mime_time: Option<&mut std::time::Duration>,
+) -> Item {
     let file_name = file_info
         .attribute_as_string(gio::FILE_ATTRIBUTE_STANDARD_NAME)
         .unwrap_or_default();
     let mtime = file_info.attribute_uint64(gio::FILE_ATTRIBUTE_TIME_MODIFIED);
     let mut is_desktop = false;
-    let remote = path.parent().is_none_or(gvfs_dir_is_remote);
-    let is_dir = matches!(file_info.file_type(), gio::FileType::Directory);
+    let remote = gvfs_entry_is_remote(&path);
+    let file_type = file_info.file_type();
+    let is_dir = file_type == gio::FileType::Directory;
+    let target_kind_known = matches!(
+        file_type,
+        gio::FileType::Directory | gio::FileType::Regular | gio::FileType::Special
+    );
 
     let size_opt = (!is_dir).then_some(file_info.size() as u64);
 
@@ -270,7 +309,7 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
     } else {
         // ALWAYS assume we're remote for mime guessing here, since gvfs reading can be expensive
         // @todo - expose this as a config option?
-        let mime = mime_for_path(&path, None, true);
+        let mime = scan_mime_for_path(&path, None, true, mime_time);
 
         //TODO: clean this up, implement for trash
         let icon_name_opt = if mime == "application/x-desktop" {
@@ -296,20 +335,11 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
         }
     };
 
-    let mut children_opt = None;
-    let mut dir_size = DirSize::NotDirectory;
-    if is_dir && !remote {
-        dir_size = DirSize::Calculating(Controller::default());
-        //TODO: calculate children in the background (and make it cancellable?)
-        match fs::read_dir(&path) {
-            Ok(entries) => {
-                children_opt = Some(entries.count());
-            }
-            Err(err) => {
-                log::warn!("failed to read directory {}: {}", path.display(), err);
-            }
-        }
-    }
+    let dir_size = if is_dir && !remote {
+        DirSize::Calculating(Controller::default())
+    } else {
+        DirSize::NotDirectory
+    };
 
     let display_name = display_name_for_file(&path, &file_info.display_name(), false, is_desktop);
     let hidden = file_name.starts_with('.');
@@ -321,13 +351,12 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
         metadata: ItemMetadata::GvfsPath {
             mtime,
             size_opt,
-            children_opt,
+            children_opt: None,
             is_dir,
+            target_kind_known,
         },
         hidden,
-        image_dimensions: (!remote && mime.type_() == mime::IMAGE)
-            .then(|| image::image_dimensions(&path).ok())
-            .flatten(),
+        image_dimensions: None,
         location_opt: Some(Location::Path(path)),
         mime,
         icon_handle_grid,
@@ -349,7 +378,7 @@ pub fn item_from_gvfs_info(path: PathBuf, file_info: gio::FileInfo, sizes: IconS
 pub fn item_from_search_item(search_item: SearchItem, sizes: IconSizes) -> Item {
     match search_item {
         SearchItem::Path(path, name, metadata) => {
-            item_from_entry_inner(path, name, metadata, None, sizes)
+            item_from_scanned_entry(path, name, metadata, None, sizes, None)
         }
         SearchItem::Trash(entry, size) => item_from_trash_entry(entry, size, sizes),
     }
@@ -361,25 +390,31 @@ pub fn item_from_entry(
     metadata: fs::Metadata,
     sizes: IconSizes,
 ) -> Item {
-    item_from_entry_inner(path, name, metadata, None, sizes)
+    item_from_scanned_entry(path, name, metadata, None, sizes, None)
 }
 
-pub(crate) fn item_from_symlink_entry(
+fn scan_mime_for_path(
+    path: &Path,
+    metadata: Option<&Metadata>,
+    remote: bool,
+    mime_time: Option<&mut std::time::Duration>,
+) -> Mime {
+    let Some(mime_time) = mime_time else {
+        return mime_for_path(path, metadata, remote);
+    };
+    let started = std::time::Instant::now();
+    let mime = mime_for_path(path, metadata, remote);
+    *mime_time += started.elapsed();
+    mime
+}
+
+pub(crate) fn item_from_scanned_entry(
     path: PathBuf,
     name: String,
     metadata: fs::Metadata,
-    link_metadata: fs::Metadata,
+    link_metadata: Option<fs::Metadata>,
     sizes: IconSizes,
-) -> Item {
-    item_from_entry_inner(path, name, metadata, Some(Box::new(link_metadata)), sizes)
-}
-
-fn item_from_entry_inner(
-    path: PathBuf,
-    name: String,
-    metadata: fs::Metadata,
-    link_metadata: Option<Box<fs::Metadata>>,
-    sizes: IconSizes,
+    mime_time: Option<&mut std::time::Duration>,
 ) -> Item {
     let mut is_desktop = false;
     let mut is_gvfs = false;
@@ -392,7 +427,7 @@ fn item_from_entry_inner(
         #[cfg(feature = "gvfs")]
         FsKind::Gvfs => {
             is_gvfs = true;
-            path.parent().is_none_or(gvfs_dir_is_remote)
+            gvfs_entry_is_remote(&path)
         }
         #[cfg(not(feature = "gvfs"))]
         FsKind::Gvfs => {
@@ -414,7 +449,7 @@ fn item_from_entry_inner(
                 folder_icon(&path, sizes.list_condensed()),
             )
         } else {
-            let mime = mime_for_path(&path, Some(&metadata), remote);
+            let mime = scan_mime_for_path(&path, Some(&metadata), remote, mime_time);
             //TODO: clean this up, implement for trash
             let icon_name_opt = if mime == "application/x-desktop" {
                 is_desktop = true;
@@ -453,7 +488,7 @@ fn item_from_entry_inner(
         is_mount_point: false,
         metadata: ItemMetadata::Path {
             metadata,
-            link_metadata,
+            link_metadata: link_metadata.map(Box::new),
             children_opt: None,
         },
         hidden,
@@ -804,10 +839,14 @@ impl Item {
             }
         }
 
-        if let Some(path) = self.path_opt()
-            && let Ok(img) = image::image_dimensions(path)
+        if self.mime.type_() == mime::IMAGE
+            && let Some((width, height)) =
+                self.image_dimensions
+                    .or_else(|| match self.thumbnail_opt.as_ref() {
+                        Some(ItemThumbnail::Image(_, dimensions)) => *dimensions,
+                        _ => None,
+                    })
         {
-            let (width, height) = img;
             details = details.push(widget::text::body(format!("{width}x{height}")));
         }
         column = column.push(details);
@@ -927,4 +966,51 @@ impl Item {
 pub enum SearchItem {
     Path(PathBuf, String, fs::Metadata),
     Trash(TrashItem, TrashItemSize),
+}
+
+#[cfg(all(test, feature = "gvfs"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gvfs_mount_root_uses_provider_metadata_instead_of_the_local_bridge() {
+        let runtime = Path::new("/run/user/1000");
+        let root = runtime.join("gvfs/dav:host=example.test");
+        assert_eq!(
+            gvfs_provider_path(&root, Some(runtime)),
+            Some(root.as_path())
+        );
+        let nested = root.join("folder/file");
+        assert_eq!(gvfs_provider_path(&nested, Some(runtime)), nested.parent());
+        assert_eq!(gvfs_provider_path(Path::new("/"), Some(runtime)), None);
+    }
+
+    #[test]
+    fn gvfs_rows_defer_child_counts_and_image_dimensions() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fixture = tempfile::tempdir()?;
+        let folder = fixture.path().join("folder");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("child"), b"child")?;
+        let image = fixture.path().join("image.png");
+        image::RgbImage::new(3, 2).save(&image)?;
+
+        for (path, kind) in [
+            (folder, gio::FileType::Directory),
+            (image, gio::FileType::Regular),
+        ] {
+            let info = gio::FileInfo::new();
+            let name = path.file_name().unwrap();
+            info.set_name(name);
+            info.set_display_name(name.to_str().unwrap());
+            info.set_file_type(kind);
+            info.set_size(fs::metadata(&path)?.len() as i64);
+            let item = item_from_gvfs_info(path, info, IconSizes::default());
+            assert!(item.state.allow_automatic_preview);
+            assert!(item.metadata.children_count().is_none());
+            assert!(item.image_dimensions.is_none());
+            assert!(item.thumbnail_opt.is_none());
+        }
+        Ok(())
+    }
 }

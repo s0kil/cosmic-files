@@ -105,6 +105,23 @@ pub struct ScannedLocation {
     pub parent: Option<Box<Item>>,
     pub items: Vec<Item>,
     pub error: Option<io::ErrorKind>,
+    pub(crate) directory_identity: Option<crate::storage::DirectoryIdentity>,
+}
+
+impl ScannedLocation {
+    pub(crate) fn with_directory_identity(mut self) -> Self {
+        if self.error.is_none()
+            && let Some(path) = self.location.path_opt()
+            && let Some(metadata) = self
+                .parent
+                .as_ref()
+                .and_then(|parent| parent.metadata.path_entry_metadata())
+        {
+            self.directory_identity =
+                crate::storage::DirectoryIdentity::from_metadata(path, metadata);
+        }
+        self
+    }
 }
 
 impl std::fmt::Display for Location {
@@ -279,6 +296,7 @@ impl Location {
             parent,
             items,
             error,
+            directory_identity: None,
         }
     }
 

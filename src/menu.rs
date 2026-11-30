@@ -17,6 +17,7 @@ use crate::config::{Config, ContextActionPreset};
 use crate::fl;
 use crate::item::ItemMetadata;
 use crate::location::{Location, SearchLocation};
+use crate::saved_search::FilePinIdentity;
 use crate::tab::{self, HeadingOptions, LocationMenuAction, Tab};
 use crate::trash::{Trash, TrashExt};
 
@@ -32,6 +33,28 @@ const fn menu_button_optional(
         menu::Item::Button(label, None, action)
     } else {
         menu::Item::ButtonDisabled(label, None, action)
+    }
+}
+
+fn pin_label(tab: Option<&Tab>, selected: usize) -> String {
+    if selected > 1 {
+        return fl!("pin-item-locations");
+    }
+    let can_verify = tab
+        .and_then(|tab| tab.selected_items().next())
+        .is_some_and(|item| {
+            if let Some(Location::Path(path)) = &item.location_opt {
+                item.metadata
+                    .path_entry_metadata()
+                    .is_some_and(|metadata| FilePinIdentity::observe(path, metadata).is_some())
+            } else {
+                false
+            }
+        });
+    if can_verify {
+        fl!("pin-item")
+    } else {
+        fl!("pin-item-location")
     }
 }
 
@@ -246,11 +269,7 @@ pub fn context_menu(
                     if matches!(tab.mode, tab::Mode::App) {
                         children.push(menu::Item::Divider);
                         children.push(menu_item(
-                            if selected == 1 {
-                                fl!("pin-item-location")
-                            } else {
-                                fl!("pin-item-locations")
-                            },
+                            pin_label(Some(tab), selected),
                             Action::AddToSidebar,
                         ));
                         if tab.selected_local_parent().is_some() {
@@ -660,11 +679,7 @@ pub fn menu_bar<'a>(
                         menu::Item::Button(fl!("reload-folder"), None, Action::Reload),
                         menu::Item::Divider,
                         menu_button_optional(
-                            if selected > 1 {
-                                fl!("pin-item-locations")
-                            } else {
-                                fl!("pin-item-location")
-                            },
+                            pin_label(tab_opt, selected),
                             Action::AddToSidebar,
                             selected > 0,
                         ),

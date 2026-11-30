@@ -1,9 +1,13 @@
 #[cfg(target_os = "linux")]
 use super::scan_search;
-use super::{SearchOutcome, SearchTraversal, walk_search, walk_search_scoped};
+use super::{
+    PathSearch, SearchMatcher, SearchOutcome, SearchProgress, SearchTraversal, WalkObservation,
+    search_path, search_recent_paths, walk_search, walk_search_scoped,
+};
 use crate::item::SearchItem;
 use crate::location::SearchLocation;
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, FileTimes};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -130,6 +134,10 @@ fn search_keeps_paths_and_matches_names_without_reading_contents() -> io::Result
         paths(["two/archive.tar.gz"])
     );
     assert_eq!(
+        fixture.matches("ARCHIVE.TAR.GZ", false),
+        paths(["two/archive.tar.gz"])
+    );
+    assert_eq!(
         fixture.matches("C++_計画", false),
         paths(["two/C++_計画.txt"])
     );
@@ -193,8 +201,6 @@ fn current_folder_scope_keeps_direct_hits_and_skips_descendants() -> io::Result<
 
 #[test]
 fn search_cancels_amid_unmatched_entries() -> io::Result<()> {
-    use std::cell::Cell;
-
     let fixture = SearchFixture::new()?;
     for index in 0..64 {
         fixture.file(format!("unmatched-{index}.txt"), index, "")?;
@@ -206,12 +212,126 @@ fn search_cancels_amid_unmatched_entries() -> io::Result<()> {
         false,
         || {
             visits.set(visits.get() + 1);
-            visits.get() < 10
+            visits.get() < 25
         },
         |_, _| panic!("the fixture has no filename matches"),
     );
     assert_eq!(outcome, SearchOutcome::Stopped);
-    assert_eq!(visits.get(), 10);
+    assert_eq!(visits.get(), 25);
+    Ok(())
+}
+
+#[test]
+fn search_stops_when_a_directory_observation_cancels_the_run() -> io::Result<()> {
+    let fixture = SearchFixture::new()?;
+    fixture.file("branch/needle.txt", 1, "")?;
+    let search = PathSearch {
+        root: &fixture.root,
+        show_hidden: true,
+        traversal: SearchTraversal::Recursive,
+        mount_paths: HashSet::new(),
+    };
+    let running = Cell::new(true);
+    let outcome = search_path(
+        &search,
+        &SearchMatcher::new("needle"),
+        &SearchProgress::default(),
+        &|| running.get(),
+        &mut |_, _| panic!("entries must not be emitted after cancellation"),
+        Some(&mut |observation| {
+            match observation {
+                WalkObservation::Directory(path) if path == fixture.root => {}
+                WalkObservation::Directory(_) => running.set(false),
+                WalkObservation::Entry(_) => panic!("canceled subtree must not be captured"),
+            }
+            true
+        }),
+    );
+    assert_eq!(outcome, SearchOutcome::Stopped);
+    Ok(())
+}
+
+#[test]
+fn search_reports_only_mount_boundaries_it_encounters() -> io::Result<()> {
+    let fixture = SearchFixture::new()?;
+    fixture.file("needle.txt", 1, "")?;
+    fixture.file("needle mount/nested/needle.txt", 2, "")?;
+    fixture.file(".needle mount/needle.txt", 3, "")?;
+    let mounts = HashSet::from([
+        fixture.root.join("needle mount"),
+        fixture.root.join("needle mount/nested"),
+        fixture.root.join(".needle mount"),
+        fixture.root.join("absent"),
+    ]);
+    for (show_hidden, expected_excluded) in [(false, 1), (true, 2)] {
+        let search = PathSearch {
+            root: &fixture.root,
+            show_hidden,
+            traversal: SearchTraversal::Recursive,
+            mount_paths: mounts.clone(),
+        };
+        let progress = SearchProgress::default();
+        let mut hits = Vec::new();
+        let outcome = search_path(
+            &search,
+            &SearchMatcher::new("needle"),
+            &progress,
+            &|| true,
+            &mut |rank, _| {
+                hits.push(rank.path().to_path_buf());
+                true
+            },
+            None,
+        );
+        assert_eq!(outcome, SearchOutcome::Complete);
+        assert_eq!(progress.excluded_mounts.get(), expected_excluded);
+        assert_eq!(hits, [fixture.root.join("needle.txt")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn recents_filters_hidden_matches_before_counting_and_deduplicates_paths() -> io::Result<()> {
+    let fixture = SearchFixture::new()?;
+    fixture.file("needle-visible", 1, "")?;
+    fixture.file(".needle-dot", 2, "")?;
+    fixture.file("needle-by-manifest", 3, "")?;
+    fixture.file(".hidden", 4, "needle-by-manifest\n")?;
+    let bookmarks = [
+        "needle-visible",
+        ".needle-dot",
+        "needle-by-manifest",
+        "needle-visible",
+        "needle-deleted",
+    ]
+    .map(|name| fixture.root.join(name));
+    for (show_hidden, expected) in [
+        (false, paths(["needle-visible"])),
+        (
+            true,
+            paths(["needle-visible", ".needle-dot", "needle-by-manifest"]),
+        ),
+    ] {
+        let mut hits = Vec::new();
+        let outcome = search_recent_paths(
+            bookmarks.clone(),
+            &SearchMatcher::new("needle"),
+            show_hidden,
+            &|| true,
+            &mut |rank, _| {
+                hits.push(
+                    rank.path()
+                        .strip_prefix(&fixture.root)
+                        .unwrap()
+                        .to_path_buf(),
+                );
+                true
+            },
+        );
+        assert_eq!(outcome, SearchOutcome::Complete);
+        assert_eq!(hits.len(), expected.len());
+        assert_eq!(hits.into_iter().collect::<BTreeSet<_>>(), expected);
+    }
     Ok(())
 }
 
@@ -328,6 +448,8 @@ fn search_finds_token_order_and_separator_variants() -> io::Result<()> {
 
     assert_eq!(fixture.matches("budget final", false), expected);
     assert_eq!(fixture.matches("FINAL budget", false), expected);
+    assert_eq!(fixture.matches("budget budget final", false), expected);
+    assert!(fixture.matches("budget+final", false).is_empty());
     Ok(())
 }
 
@@ -355,10 +477,36 @@ fn search_preserves_non_utf8_path_identity() -> io::Result<()> {
     fixture.file(&raw, 1, "")?;
     fixture.file("byte-name-�", 2, "")?;
 
+    let expected = BTreeSet::from([raw.clone(), PathBuf::from("byte-name-�")]);
+    assert_eq!(fixture.matches("byte-name-", false), expected);
+
+    let items =
+        super::super::path::scan_path_checked(&fixture.root, crate::config::IconSizes::default())?;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].display_name, items[1].display_name);
+    for path in &expected {
+        let path = fixture.root.join(path);
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item.path_opt() == Some(&path))
+                .count(),
+            1
+        );
+    }
+
+    fixture.file(".hidden", 3, "byte-name-�\n")?;
+    let items =
+        super::super::path::scan_path_checked(&fixture.root, crate::config::IconSizes::default())?;
     assert_eq!(
-        fixture.matches("byte-name-", false),
-        BTreeSet::from([raw, PathBuf::from("byte-name-�")])
+        items
+            .iter()
+            .filter(|item| !item.hidden)
+            .filter_map(|item| item.path_opt())
+            .collect::<Vec<_>>(),
+        [&fixture.root.join(&raw)],
     );
+    assert_eq!(fixture.matches("byte-name-", false), BTreeSet::from([raw]),);
     Ok(())
 }
 

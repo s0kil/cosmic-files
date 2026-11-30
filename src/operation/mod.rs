@@ -2,6 +2,7 @@ use compio::runtime::JoinError;
 use cosmic::iced::futures::channel::mpsc::Sender;
 use cosmic::iced::futures::{self, SinkExt, StreamExt, stream};
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -38,6 +39,7 @@ async fn handle_replace(
     file_to: PathBuf,
     multiple: bool,
     conflict_count: usize,
+    can_replace: bool,
 ) -> ReplaceResult {
     let item_from = match item_from_path(file_from, IconSizes::default()) {
         Ok(ok) => Box::new(ok),
@@ -66,9 +68,10 @@ async fn handle_replace(
                 multiple,
                 apply_to_all: false,
                 conflict_count,
+                can_replace,
                 tx,
             },
-            Some(REPLACE_BUTTON_ID.clone()),
+            can_replace.then(|| REPLACE_BUTTON_ID.clone()),
         ))
         .await;
     rx.recv().await.unwrap_or(ReplaceResult::Cancel)
@@ -132,29 +135,36 @@ async fn copy_or_move(
         // A quick rename must never replace an object that appeared during
         // the batch or while another program was writing to the destination.
         let mut from_to_pairs = Vec::new();
-        let mut renamed = Vec::new();
+        let mut context = Context::new(controller.clone());
         for (from, to) in from_to_pairs_iter {
-            controller
-                .check()
-                .await
-                .map_err(|state| OperationError::from_state(state, &controller))?;
+            if let Err(state) = controller.check().await {
+                return Err(
+                    OperationError::from_state(state, &controller).with_selection(context.op_sel)
+                );
+            }
             if matches!(method, Method::Move { .. }) {
                 let from_blocking = from.clone();
                 let to_blocking = to.clone();
                 let result = compio::runtime::spawn_blocking(move || {
                     guards::rename_without_replacing(&from_blocking, &to_blocking)
                 })
-                .await
-                .map_err(wrap_compio_spawn_error)?;
+                .await;
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        return Err(wrap_compio_spawn_error(error).with_selection(context.op_sel));
+                    }
+                };
                 if result.is_ok() {
-                    renamed.push((from, to));
+                    context.protect_output(to.clone());
+                    context.op_sel.ignored.push(from.clone());
+                    context.op_sel.selected.push(to.clone());
+                    context.op_sel.moved.push((from, to));
                     continue;
                 }
             }
             from_to_pairs.push((from, to));
         }
-
-        let mut context = Context::new(controller.clone());
 
         {
             let controller = controller.clone();
@@ -177,7 +187,7 @@ async fn copy_or_move(
 
         {
             let msg_tx = msg_tx.clone();
-            context = context.on_replace(move |op, conflict_count| {
+            context = context.on_replace(move |op, conflict_count, can_replace| {
                 let msg_tx = msg_tx.clone();
                 Box::pin(handle_replace(
                     msg_tx,
@@ -185,19 +195,15 @@ async fn copy_or_move(
                     op.to.clone(),
                     true,
                     conflict_count,
+                    can_replace,
                 ))
             });
         }
 
-        context
-            .recursive_copy_or_move(from_to_pairs, method)
-            .await?;
-        for (from, to) in renamed {
-            context.op_sel.ignored.push(from.clone());
-            context.op_sel.selected.push(to.clone());
-            context.op_sel.moved.push((from, to));
+        match context.recursive_copy_or_move(from_to_pairs, method).await {
+            Ok(_) => Ok(context.op_sel),
+            Err(error) => Err(error.with_selection(context.op_sel)),
         }
-        Ok(context.op_sel)
     })
     .await
     .map_err(wrap_compio_spawn_error)?
@@ -264,48 +270,34 @@ pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
     ];
 
     let mut to = to.to_owned();
-    if let Some(file_name) = from.file_name().and_then(|name| name.to_str()) {
+    if let Some(file_name) = from.file_name() {
         let (stem, ext) = if from.is_dir() {
-            (file_name.to_string(), None)
+            (file_name, None)
         } else {
-            let file_name = file_name.to_string();
             COMPOUND_EXTENSIONS
                 .iter()
                 .copied()
-                .find(|&ext| file_name.ends_with(ext))
-                .map(|ext| {
-                    (
-                        file_name.strip_suffix(ext).unwrap().to_string(),
-                        Some(ext[1..].to_string()),
-                    )
+                .find_map(|ext| {
+                    let stem = file_name.to_str()?.strip_suffix(ext)?;
+                    Some((OsStr::new(stem), Some(OsStr::new(&ext[1..]))))
                 })
-                .unwrap_or_else(|| {
-                    from.file_stem()
-                        .and_then(|s| s.to_str())
-                        .map_or((file_name, None), |stem| {
-                            (
-                                stem.to_string(),
-                                from.extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(str::to_string),
-                            )
-                        })
-                })
+                .unwrap_or_else(|| (from.file_stem().unwrap_or(file_name), from.extension()))
         };
 
         for n in 0.. {
-            let new_name = if n == 0 {
-                file_name.to_string()
+            if n == 0 {
+                to.push(file_name);
             } else {
-                match ext {
-                    Some(ref ext) => format!("{} ({} {}).{}", stem, fl!("copy_noun"), n, ext),
-                    None => format!("{} ({} {})", stem, fl!("copy_noun"), n),
+                let mut new_name = stem.to_os_string();
+                new_name.push(format!(" ({} {n})", fl!("copy_noun")));
+                if let Some(ext) = ext {
+                    new_name.push(".");
+                    new_name.push(ext);
                 }
-            };
+                to.push(new_name);
+            }
 
-            to.push(&new_name);
-
-            if !matches!(to.try_exists(), Ok(true)) {
+            if fs::symlink_metadata(&to).is_err() {
                 break;
             }
             // Continue if a copy with index exists
@@ -433,6 +425,7 @@ pub enum OperationErrorType {
 pub struct OperationError {
     pub kind: OperationErrorType,
     pub(crate) trashed: Vec<PathBuf>,
+    pub(crate) selection: OperationSelection,
 }
 
 impl OperationError {
@@ -448,6 +441,7 @@ impl OperationError {
         Self {
             kind: OperationErrorType::Generic(message),
             trashed: Vec::new(),
+            selection: OperationSelection::default(),
         }
     }
 
@@ -457,6 +451,7 @@ impl OperationError {
         Self {
             kind: OperationErrorType::Generic(err.to_string()),
             trashed: Vec::new(),
+            selection: OperationSelection::default(),
         }
     }
 
@@ -465,6 +460,7 @@ impl OperationError {
         Self {
             kind,
             trashed: Vec::new(),
+            selection: OperationSelection::default(),
         }
     }
 
@@ -472,10 +468,16 @@ impl OperationError {
         Self {
             kind: OperationErrorType::Generic(m.into()),
             trashed: Vec::new(),
+            selection: OperationSelection::default(),
         }
     }
     fn with_trashed(mut self, paths: Vec<PathBuf>) -> Self {
         self.trashed = paths;
+        self
+    }
+
+    fn with_selection(mut self, selection: OperationSelection) -> Self {
+        self.selection = selection;
         self
     }
 }
@@ -495,7 +497,9 @@ impl Operation {
     pub fn pending_text(&self, ratio: f32, state: ControllerState) -> String {
         let percent = (ratio * 100.0) as i32;
         let progress = || match state {
-            ControllerState::Running => fl!("progress", percent = percent),
+            ControllerState::Running | ControllerState::Completed => {
+                fl!("progress", percent = percent)
+            }
             ControllerState::Paused => fl!("progress-paused", percent = percent),
             ControllerState::Cancelled => fl!("progress-cancelled", percent = percent),
             ControllerState::Failed => fl!("progress-failed", percent = percent),
@@ -704,10 +708,18 @@ impl Operation {
         msg_tx: &Arc<TokioMutex<Sender<Message>>>,
         controller: Controller,
     ) -> Result<OperationSelection, OperationError> {
-        let controller_clone = controller.clone();
+        let result = self.perform_inner(msg_tx, controller.clone()).await;
+        controller.finish(result.is_ok());
+        result
+    }
 
+    async fn perform_inner(
+        self,
+        msg_tx: &Arc<TokioMutex<Sender<Message>>>,
+        controller: Controller,
+    ) -> Result<OperationSelection, OperationError> {
         //TODO: IF ERROR, RETURN AN Operation THAT CAN UNDO THE CURRENT STATE
-        let paths: Result<OperationSelection, OperationError> = match self {
+        match self {
             Self::Compress {
                 paths,
                 to,
@@ -1250,11 +1262,7 @@ impl Operation {
                     ..OperationSelection::default()
                 })
             }
-        };
-
-        controller_clone.set_progress(1.0);
-
-        paths
+        }
     }
 }
 
@@ -1476,6 +1484,412 @@ mod tests {
         assert!(result.unwrap().moved.is_empty());
         assert_eq!(std::fs::read(real.join("file"))?, b"original contents");
         assert!(std::fs::symlink_metadata(real.join("link"))?.is_symlink());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn move_conflicts_cannot_replace_an_output_from_the_same_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for action in [
+            ReplaceResult::Skip(false),
+            ReplaceResult::KeepBoth,
+            ReplaceResult::Replace(true),
+            ReplaceResult::Cancel,
+        ] {
+            let fixture = tempdir()?;
+            let first = fixture.path().join("first");
+            let second = fixture.path().join("second");
+            let existing = fixture.path().join("existing");
+            let to = fixture.path().join("destination");
+            for directory in [&first, &second, &existing, &to] {
+                fs::create_dir(directory)?;
+            }
+            let first = first.join("same.txt");
+            let second = second.join("same.txt");
+            let existing = existing.join("old.txt");
+            let first_output = to.join("same.txt");
+            let old_output = to.join("old.txt");
+            fs::write(&first, b"first contents")?;
+            fs::write(&second, b"second contents")?;
+            fs::write(&existing, b"ordinary replacement")?;
+            fs::write(&old_output, b"preexisting contents")?;
+
+            let (tx, mut rx) = mpsc::channel(1);
+            let controller = Controller::default();
+            let observer = controller.clone();
+            let move_entries = Operation::Move {
+                paths: vec![existing.clone(), first.clone(), second.clone()],
+                to: to.clone(),
+                cross_device_copy: false,
+            };
+            let execute = async move {
+                move_entries
+                    .perform(&sync::Mutex::new(tx).into(), controller)
+                    .await
+            };
+            let answer_conflicts = async move {
+                let mut conflicts = Vec::new();
+                while let Some(message) = rx.next().await {
+                    if let Message::DialogPush(
+                        DialogPage::Replace {
+                            can_replace, tx, ..
+                        },
+                        _,
+                    ) = message
+                    {
+                        conflicts.push(can_replace);
+                        let answer = if can_replace {
+                            ReplaceResult::Replace(true)
+                        } else {
+                            action
+                        };
+                        tx.send(answer).await.unwrap();
+                    }
+                }
+                conflicts
+            };
+
+            let (conflicts, selection) = future::join(answer_conflicts, execute).await;
+            assert_eq!(conflicts, [true, false]);
+            let selection = selection?;
+            assert_eq!(observer.is_cancelled(), action == ReplaceResult::Cancel);
+            assert_eq!(observer.progress() == 1.0, action != ReplaceResult::Cancel);
+            observer.cancel();
+            assert_eq!(observer.is_cancelled(), action == ReplaceResult::Cancel);
+            assert_eq!(fs::read(&first_output)?, b"first contents");
+            assert!(!first.exists());
+            assert!(selection.moved.contains(&(first, first_output)));
+            assert_eq!(fs::read(&old_output)?, b"ordinary replacement");
+            assert_eq!(existing.exists(), action == ReplaceResult::Cancel);
+            if action == ReplaceResult::KeepBoth {
+                assert!(!second.exists());
+                let (_, second_output) = selection
+                    .moved
+                    .iter()
+                    .find(|(source, _)| *source == second)
+                    .unwrap();
+                assert_eq!(fs::read(second_output)?, b"second contents");
+            } else {
+                assert_eq!(fs::read(second)?, b"second contents");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    async fn failed_move_preserves_already_published_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempdir()?;
+        let source = fixture.path().join("source");
+        let to = fixture.path().join("destination");
+        fs::create_dir(&source)?;
+        fs::create_dir(&to)?;
+        let first = source.join("first.txt");
+        let second = source.join("second.txt");
+        let first_output = to.join("first.txt");
+        fs::write(&first, b"first contents")?;
+        fs::write(&second, b"second contents")?;
+        fs::create_dir(to.join("second.txt"))?;
+
+        let (tx, _rx) = mpsc::channel(1);
+        let controller = Controller::default();
+        let observer = controller.clone();
+        let error = Operation::Move {
+            paths: vec![first.clone(), second.clone()],
+            to,
+            cross_device_copy: false,
+        }
+        .perform(&sync::Mutex::new(tx).into(), controller)
+        .await
+        .unwrap_err();
+
+        assert!(observer.is_failed());
+        observer.cancel();
+        assert!(observer.is_failed());
+        assert_eq!(error.selection.selected, [first_output.clone()]);
+        assert_eq!(
+            error.selection.moved,
+            [(first.clone(), first_output.clone())]
+        );
+        assert!(!first.exists());
+        assert_eq!(fs::read(first_output)?, b"first contents");
+        assert_eq!(fs::read(second)?, b"second contents");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    #[ignore = "needs COSMIC_FILES_TEST_CASEFOLD_DIR on a disposable case-insensitive filesystem"]
+    async fn move_cannot_replace_a_case_alias_of_its_own_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let disk = std::env::var_os("COSMIC_FILES_TEST_CASEFOLD_DIR")
+            .expect("supply a disposable case-insensitive filesystem");
+        let fixture = tempfile::tempdir_in(disk)?;
+        let first = fixture.path().join("first");
+        let second = fixture.path().join("second");
+        let to = fixture.path().join("target");
+        for directory in [&first, &second, &to] {
+            fs::create_dir(directory)?;
+        }
+        let first = first.join("Report.txt");
+        let second = second.join("report.txt");
+        fs::write(&first, b"first contents")?;
+        fs::write(&second, b"second contents")?;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let move_entries = Operation::Move {
+            paths: vec![first.clone(), second.clone()],
+            to: to.clone(),
+            cross_device_copy: false,
+        };
+        let execute = async move {
+            move_entries
+                .perform(&sync::Mutex::new(tx).into(), Controller::default())
+                .await
+        };
+        let answer_conflict = async move {
+            let message = rx.next().await.expect("case alias must conflict");
+            let Message::DialogPush(
+                DialogPage::Replace {
+                    can_replace, tx, ..
+                },
+                _,
+            ) = message
+            else {
+                panic!("expected a conflict dialog");
+            };
+            assert!(!can_replace);
+            tx.send(ReplaceResult::Replace(true)).await.unwrap();
+        };
+
+        future::join(execute, answer_conflict).await.0?;
+        assert!(!first.exists());
+        assert_eq!(fs::read(second)?, b"second contents");
+        assert_eq!(fs::read(to.join("Report.txt"))?, b"first contents");
+        assert_eq!(fs::read(to.join("report.txt"))?, b"first contents");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_both_reserves_broken_symlinks_and_preserves_non_utf8_names() -> io::Result<()> {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let fixture = tempdir()?;
+        let name = std::ffi::OsStr::from_bytes(b"missing-\xff.txt");
+        let existing = fixture.path().join(name);
+        symlink("missing", &existing)?;
+
+        let spare = super::copy_unique_path(&existing, fixture.path());
+        let spare_name = spare.file_name().unwrap().as_bytes();
+        assert_ne!(spare, existing);
+        assert!(spare_name.starts_with(b"missing-\xff ("));
+        assert!(spare_name.ends_with(b"1).txt"));
+        assert_eq!(spare.parent(), Some(fixture.path()));
+        assert!(fs::symlink_metadata(existing)?.is_symlink());
+        Ok(())
+    }
+
+    async fn replace_during_transfer(
+        operation: Operation,
+        controller: Controller,
+    ) -> Result<OperationSelection, OperationError> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let execute = async move {
+            operation
+                .perform(&sync::Mutex::new(tx).into(), controller)
+                .await
+        };
+        let answer_conflicts = async move {
+            while let Some(message) = rx.next().await {
+                if let Message::DialogPush(
+                    DialogPage::Replace {
+                        can_replace, tx, ..
+                    },
+                    _,
+                ) = message
+                {
+                    assert!(can_replace);
+                    tx.send(ReplaceResult::Replace(false)).await.unwrap();
+                }
+            }
+        };
+        future::join(answer_conflicts, execute).await.1
+    }
+
+    fn cancel_after_partial_write(
+        controller: Controller,
+        output_directory: PathBuf,
+        name: &'static str,
+        input_length: u64,
+    ) -> std::thread::JoinHandle<u64> {
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_secs(6) {
+                let direct_length = fs::metadata(output_directory.join(name))
+                    .ok()
+                    .map(|m| m.len());
+                let staged_length = fs::read_dir(&output_directory)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .find_map(|entry| {
+                        entry
+                            .file_name()
+                            .as_encoded_bytes()
+                            .starts_with(b".cosmic-files-transfer-")
+                            .then(|| fs::metadata(entry.path().join("contents")).ok())
+                            .flatten()
+                            .map(|metadata| metadata.len())
+                    });
+                let bytes = staged_length.or(direct_length).unwrap_or_default();
+                if bytes >= 128 * 1024 && bytes < input_length {
+                    controller.cancel();
+                    return bytes;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            0
+        })
+    }
+
+    #[test(compio::test)]
+    async fn cancelling_an_overwrite_after_writing_begins_preserves_the_old_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const INPUT_LENGTH: u64 = 32 * 1024 * 1024;
+        let fixture = tempdir()?;
+        let source_dir = fixture.path().join("source");
+        let to = fixture.path().join("destination");
+        fs::create_dir(&source_dir)?;
+        fs::create_dir(&to)?;
+        let source = source_dir.join("payload");
+        let destination = to.join("payload");
+        fs::File::create(&source)?.set_len(INPUT_LENGTH)?;
+        fs::write(&destination, b"previous bytes")?;
+
+        let controller = Controller::default();
+        let observer = controller.clone();
+        let watcher =
+            cancel_after_partial_write(controller.clone(), to.clone(), "payload", INPUT_LENGTH);
+        let result = replace_during_transfer(
+            Operation::Copy {
+                paths: vec![source.clone()],
+                to: to.clone(),
+            },
+            controller,
+        )
+        .await;
+        let copied_bytes = watcher.join().unwrap();
+        assert!(
+            copied_bytes > 0,
+            "cancellation did not observe a partial write"
+        );
+        eprintln!("Cancelled same-device overwrite after observing {copied_bytes} staged bytes");
+        assert!(result.is_err());
+        assert!(observer.is_cancelled());
+        assert_eq!(fs::metadata(source)?.len(), INPUT_LENGTH);
+        assert_eq!(fs::read(destination)?, b"previous bytes");
+        assert_eq!(fs::read_dir(to)?.count(), 1, "staging must be cleaned up");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    #[ignore = "needs COSMIC_FILES_TEST_CROSS_DEVICE_DIR on a separate scratch filesystem"]
+    async fn cancelling_cross_device_move_keeps_the_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::MetadataExt;
+
+        const INPUT_LENGTH: u64 = 32 * 1024 * 1024;
+        let fixture = tempdir()?;
+        let destination_parent = std::env::var_os("COSMIC_FILES_TEST_CROSS_DEVICE_DIR")
+            .expect("supply a separate disposable destination filesystem");
+        let to = tempfile::tempdir_in(destination_parent)?;
+        let source = fixture.path().join("payload");
+        fs::File::create(&source)?.set_len(INPUT_LENGTH)?;
+        assert_ne!(fs::metadata(&source)?.dev(), fs::metadata(to.path())?.dev());
+
+        for cross_device_copy in [false, true] {
+            let controller = Controller::default();
+            let observer = controller.clone();
+            let watcher = cancel_after_partial_write(
+                controller.clone(),
+                to.path().to_owned(),
+                "payload",
+                INPUT_LENGTH,
+            );
+            let result = replace_during_transfer(
+                Operation::Move {
+                    paths: vec![source.clone()],
+                    to: to.path().to_owned(),
+                    cross_device_copy,
+                },
+                controller,
+            )
+            .await;
+            let copied_bytes = watcher.join().unwrap();
+            assert!(
+                copied_bytes > 0,
+                "cancellation did not observe a partial write"
+            );
+            eprintln!(
+                "Cancelled cross-device move (copy fallback {cross_device_copy}) after observing {copied_bytes} output bytes"
+            );
+            assert!(result.is_err());
+            assert!(observer.is_cancelled());
+            assert_eq!(fs::metadata(&source)?.len(), INPUT_LENGTH);
+            assert_eq!(fs::read_dir(to.path())?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test(compio::test)]
+    #[ignore = "needs COSMIC_FILES_TEST_ENOSPC_DIR on a disposable 1 MiB filesystem"]
+    async fn full_filesystem_during_replace_preserves_both_originals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source_dir = tempdir()?;
+        let destination_parent = std::env::var_os("COSMIC_FILES_TEST_ENOSPC_DIR")
+            .expect("supply a separate disposable 1 MiB filesystem");
+        let to = tempfile::tempdir_in(destination_parent)?;
+        let source = source_dir.path().join("payload");
+        let destination = to.path().join("payload");
+        let payload = vec![0xA5; 4 * 1024 * 1024];
+        fs::write(&source, &payload)?;
+        fs::write(&destination, b"previous bytes")?;
+        let probe = tempfile::NamedTempFile::new_in(to.path())?;
+        let space_error = rustix::fs::fallocate(
+            probe.as_file(),
+            rustix::fs::FallocateFlags::empty(),
+            0,
+            payload.len() as u64,
+        )
+        .unwrap_err();
+        assert_eq!(space_error, rustix::io::Errno::NOSPC);
+        eprintln!("Scratch filesystem returned ENOSPC ({space_error})");
+        probe.close()?;
+
+        let controller = Controller::default();
+        let observer = controller.clone();
+        let result = replace_during_transfer(
+            Operation::Copy {
+                paths: vec![source.clone()],
+                to: to.path().to_owned(),
+            },
+            controller,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(observer.is_failed());
+        assert_eq!(fs::read(source)?, payload);
+        assert_eq!(fs::read(destination)?, b"previous bytes");
+        assert_eq!(
+            fs::read_dir(to.path())?.count(),
+            1,
+            "staging must be cleaned up"
+        );
         Ok(())
     }
 

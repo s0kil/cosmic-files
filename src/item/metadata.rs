@@ -26,10 +26,23 @@ pub enum ItemMetadata {
         size_opt: Option<u64>,
         children_opt: Option<usize>,
         is_dir: bool,
+        target_kind_known: bool,
     },
 }
 
 impl ItemMetadata {
+    pub(crate) fn directory_hint(&self) -> Option<bool> {
+        match self {
+            Self::Path { metadata, .. } if metadata.is_symlink() => None,
+            #[cfg(feature = "gvfs")]
+            Self::GvfsPath {
+                target_kind_known: false,
+                ..
+            } => None,
+            _ => Some(self.is_dir()),
+        }
+    }
+
     pub(crate) fn path_entry_metadata(&self) -> Option<&Metadata> {
         match self {
             Self::Path {

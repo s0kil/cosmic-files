@@ -6,7 +6,7 @@ These patches enable the accessibility tree and control interactions in the COSM
 - `iced-sensor-a11y.patch` forwards accessibility nodes through Iced's Sensor wrapper so its child controls remain exposed.
 - `libcosmic-accesskit-button-target.patch` sends button actions to the addressed widget.
 - `libcosmic-modal-a11y.patch` exposes the active modal with its rendered layout so screen readers can reach it.
-- `../libcosmic-menu-dismissal.patch` resets pointer state and redraws the window when a menu closes. It consumes Escape so the underlying search stays open.
+- `../libcosmic-menu-dismissal.patch` keeps the responsive menu in the window, resets pointer state and redraws after dismissal, and consumes Escape so the underlying search stays open.
 - `libcosmic-tabs-and-dropdown-a11y.patch` exposes tab names and selection, plus dropdown values, expansion state, and actions.
 - `libcosmic-search-input-a11y.patch` exposes the name and text of non-secure search fields and supports accessibility focus.
 - `accesskit-atspi-expanded-state.patch` exposes expandable, collapsed, and expanded states on Linux.
